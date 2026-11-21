@@ -50,7 +50,7 @@ class ScreenCast:
         def on_response(_conn, _sender, _obj, _iface, _sig, params):
             self.bus.signal_unsubscribe(sub)
             code, results = params.unpack()
-            cb(code == 0, results)
+            cb(code == 0, {**results, "response": code})
 
         sub = self.bus.signal_subscribe(None, "org.freedesktop.portal.Request", "Response", path,
                                         None, Gio.DBusSignalFlags.NONE, on_response)
@@ -67,14 +67,14 @@ class ScreenCast:
 
     # ---- the flow: CreateSession -> SelectSources -> Start -> OpenPipeWireRemote ----
     def start(self, restore_token: str, on_ready, on_fail) -> None:
-        """on_ready(streams: list[(node_id, props)], open_remote, new_token: str); on_fail(msg).
+        """on_ready(streams: list[(node_id, props)], open_remote, new_token: str); on_fail(msg, cancelled: bool).
 
         open_remote() returns a fresh PipeWire fd. Call it once per stream: pipewire
         clients can't share one connection (a shared fd corrupts the protocol and hangs)."""
 
         def created(ok, res):
             if not ok:
-                return on_fail(res.get("error", "couldn't create a capture session"))
+                return on_fail(res.get("error", "couldn't create a capture session"), False)
             self.session_handle = res["session_handle"]
             opts = {
                 "types": GLib.Variant("u", SOURCE_WINDOW),
@@ -91,13 +91,13 @@ class ScreenCast:
 
         def selected(ok, res):
             if not ok:
-                return on_fail(res.get("error", "window picking was cancelled"))
+                return on_fail(res.get("error", "window picking was cancelled"), res.get("response") == 1)
             self._request("Start", lambda t: GLib.Variant(
                 "(osa{sv})", (self.session_handle, "", {"handle_token": GLib.Variant("s", t)})), started)
 
         def started(ok, res):
             if not ok:
-                return on_fail(res.get("error", "window picking was cancelled"))
+                return on_fail(res.get("error", "window picking was cancelled"), res.get("response") == 1)
             on_ready(res.get("streams", []), self._open_remote, res.get("restore_token", ""))
 
         self._request("CreateSession", lambda t: GLib.Variant("(a{sv})", ({

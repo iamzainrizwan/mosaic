@@ -165,7 +165,9 @@ class Ctx:
             if unnamed:
                 self._name_when_ready(unnamed)
 
-        def fail(msg):
+        def fail(msg, cancelled):
+            if restoring and cancelled:  # picker came up instead of a silent restore: give up on it
+                return self._drop_session(sess)
             self.casts.pop(sess.id, None)
             what = ", ".join(sess.names) or "those windows"
             self.toast(f"couldn't reconnect {what}: add them again" if restoring else msg)
@@ -176,9 +178,25 @@ class Ctx:
         self.start_session(model.Session(), restoring=False)
 
     def restore_all(self) -> None:
-        for sess in self.state.sessions:
+        """Reconnect saved sessions. Silent when GNOME still recognises the windows;
+        otherwise the picker shows, and cancelling it drops that session."""
+        for sess in list(self.state.sessions):
             if sess.token:
                 self.start_session(sess, restoring=True)
+
+    def _drop_session(self, sess: model.Session) -> None:
+        cast = self.casts.pop(sess.id, None)
+        if cast:
+            cast.close()
+        if sess in self.state.sessions:
+            self.state.sessions.remove(sess)
+        self.state.save()
+
+    def _drop_if_dead(self, sid: str) -> None:
+        """Forget a session once none of its windows are captured any more."""
+        sess = self.state.session(sid)
+        if sess and all(sess.src_id(k) not in self.streams for k in range(len(sess.names))):
+            self._drop_session(sess)
 
     def forget(self, src: str) -> None:
         st = self.streams.pop(src, None)
@@ -188,11 +206,7 @@ class Ctx:
         sess = self.state.session(sid)
         if sess and i.isdigit() and int(i) not in sess.hidden:
             sess.hidden.append(int(i))
-            if all(sess.src_id(k) not in self.streams for k in range(len(sess.names))):
-                cast = self.casts.pop(sess.id, None)
-                if cast:
-                    cast.close()
-                self.state.sessions.remove(sess)
+            self._drop_if_dead(sid)
         self.state.save()
         self.pool_changed()
 
@@ -231,6 +245,7 @@ class Ctx:
     def _on_ended(self, st: Stream) -> None:
         self.streams.pop(st.src_id, None)
         self.toast(f"{self.state.name_of(st.src_id)} was closed")
+        self._drop_if_dead(st.src_id.partition(":")[0])
         self.pool_changed()
 
 
