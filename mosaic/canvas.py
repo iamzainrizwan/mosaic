@@ -96,7 +96,7 @@ class Canvas(Gtk.Widget):
             st = self.ctx.streams.get(t.src)
             tex = st.paintable.tex if st and st.alive else None
             if tex is not None:
-                dx, dy, dw, dh = model.fit_contain(tex.get_width(), tex.get_height(), w, h)
+                dx, dy, dw, dh = model.fit_contain(*st.paintable.size(), w, h)
                 snap.save()
                 snap.translate(_pt(x + dx, y + dy))
                 st.paintable.snapshot(snap, dw, dh)

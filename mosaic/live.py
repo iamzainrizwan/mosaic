@@ -14,6 +14,7 @@ Cost control:
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import time
 
@@ -54,6 +55,30 @@ def _fourcc(s: str) -> int:
 _DRM_FORMAT = {"BGRA": _fourcc("AR24"), "BGRx": _fourcc("XR24")}  # little-endian ARGB/XRGB8888
 _MODES = (_GPU, _FAST, _SLOW)  # tried in order until one delivers frames
 
+_CROP_API = GstVideo.video_crop_meta_api_get_type()
+
+
+def frame_crop(buf, fw: int, fh: int) -> tuple[int, int, int, int] | None:
+    """The window's rectangle inside the frame, from the buffer's GstVideoCropMeta.
+
+    GNOME pads window casts: an X11 window on a fractionally scaled monitor arrives in a
+    frame sized at ceil(scale) with the window in the top-left corner, and the real
+    region is only in the crop meta (pipewiresrc copies SPA_META_VideoCrop into it).
+    PyGObject can't cast Gst.Meta to VideoCropMeta, so read its x, y, width, height
+    (four guints after the 16-byte GstMeta header) through the wrapper's C pointer.
+    """
+    meta = buf.get_meta(_CROP_API)
+    if meta is None:
+        return None
+    ptr = ctypes.c_void_p.from_address(id(meta) + object.__basicsize__).value  # PyGPointer.pointer
+    if not ptr:
+        return None
+    x, y, w, h = (ctypes.c_uint * 4).from_address(ptr + 16)
+    if w == 0 or h == 0 or x + w > fw or y + h > fh or (x, y, w, h) == (0, 0, fw, fh):
+        return None
+    return x, y, w, h
+
+
 _GDK_FORMAT = {
     GstVideo.VideoFormat.BGRX: Gdk.MemoryFormat.B8G8R8X8,
     GstVideo.VideoFormat.BGRA: Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
@@ -72,9 +97,31 @@ class LivePaintable(GObject.Object, Gdk.Paintable):
     def __init__(self) -> None:
         super().__init__()
         self.tex: Gdk.Texture | None = None
+        self.crop: tuple[int, int, int, int] | None = None  # window region inside tex
+
+    def size(self) -> tuple[int, int]:
+        """Size of the visible window (the crop if there is one), 0x0 before the first frame."""
+        if self.tex is None:
+            return 0, 0
+        if self.crop:
+            return self.crop[2], self.crop[3]
+        return self.tex.get_width(), self.tex.get_height()
 
     def do_snapshot(self, snapshot, width, height):
-        if self.tex is not None:
+        if self.tex is not None and self.crop:
+            x, y, w, h = self.crop
+            sx, sy = width / w, height / h
+            r = Graphene.Rect()
+            r.init(0, 0, width, height)
+            snapshot.push_clip(r)
+            snapshot.save()
+            p = Graphene.Point()
+            p.init(-x * sx, -y * sy)
+            snapshot.translate(p)
+            self.tex.snapshot(snapshot, self.tex.get_width() * sx, self.tex.get_height() * sy)
+            snapshot.restore()
+            snapshot.pop()
+        elif self.tex is not None:
             self.tex.snapshot(snapshot, width, height)
         else:
             r = Graphene.Rect()
@@ -82,13 +129,14 @@ class LivePaintable(GObject.Object, Gdk.Paintable):
             snapshot.append_color(_PLACEHOLDER, r)
 
     def do_get_intrinsic_width(self):
-        return self.tex.get_width() if self.tex else 0
+        return self.size()[0]
 
     def do_get_intrinsic_height(self):
-        return self.tex.get_height() if self.tex else 0
+        return self.size()[1]
 
     def do_get_intrinsic_aspect_ratio(self):
-        return self.tex.get_width() / self.tex.get_height() if self.tex else 0.0
+        w, h = self.size()
+        return w / h if h else 0.0
 
     def do_get_flags(self):
         return 0
@@ -96,10 +144,10 @@ class LivePaintable(GObject.Object, Gdk.Paintable):
     def aspect(self) -> float:
         return self.do_get_intrinsic_aspect_ratio() or 16 / 9
 
-    def set_texture(self, tex: Gdk.Texture) -> None:
-        old = self.tex
-        self.tex = tex
-        if old is None or old.get_width() != tex.get_width() or old.get_height() != tex.get_height():
+    def set_texture(self, tex: Gdk.Texture, crop: tuple[int, int, int, int] | None = None) -> None:
+        old = self.size()
+        self.tex, self.crop = tex, crop
+        if self.size() != old:
             self.invalidate_size()
         self.invalidate_contents()
 
@@ -120,6 +168,7 @@ class Stream(GObject.Object):
         self.active = True        # on the stage: full rate. off: paused, occasional snapshot
         self._one_shot = False
         self._pending: Gdk.Texture | None = None
+        self._crop: tuple[int, int, int, int] | None = None
         self._scheduled = False
         self._caps = None
         self._info = None
@@ -161,6 +210,10 @@ class Stream(GObject.Object):
             self._caps, self._info = caps, info
             self._fmt = _GDK_FORMAT.get(info.finfo.format, Gdk.MemoryFormat.B8G8R8A8)
         info, buf = self._info, sample.get_buffer()
+        crop = frame_crop(buf, info.width, info.height)
+        if crop != self._crop:
+            print(f"{self.src_id}: frame {info.width}x{info.height}, window region {crop}", flush=True)
+        self._crop = crop
         if self.on_gpu:
             self._pending = sample  # turned into a texture on the main thread; holds the buffer
         else:
@@ -212,7 +265,7 @@ class Stream(GObject.Object):
                 return GLib.SOURCE_REMOVE
         if tex is not None and self.alive:
             self._got_frame = True
-            self.paintable.set_texture(tex)
+            self.paintable.set_texture(tex, self._crop)
             self.emit("frame")
             if self._one_shot and not self.active:
                 self._one_shot = False
@@ -240,6 +293,8 @@ class Stream(GObject.Object):
         data, stride = dl.download_bytes()
         pb = GdkPixbuf.Pixbuf.new_from_bytes(data, GdkPixbuf.Colorspace.RGB, True, 8,
                                              tex.get_width(), tex.get_height(), stride)
+        if self.paintable.crop:
+            pb = pb.new_subpixbuf(*self.paintable.crop)
         return pixbuf_grey(pb.scale_simple(w, h, GdkPixbuf.InterpType.HYPER))
 
     def snapshot(self) -> None:
