@@ -79,6 +79,25 @@ def frame_crop(buf, fw: int, fh: int) -> tuple[int, int, int, int] | None:
     return x, y, w, h
 
 
+def padded_crop(alpha: bytes, fw: int, fh: int) -> tuple[int, int, int, int] | None:
+    """Spot GNOME 46's padded X11 casts from the pixels: on a fractionally scaled monitor
+    an XWayland window comes in a frame ceil(scale) times its size, drawn unscaled in the
+    top-left corner with the rest transparent, and no crop meta. alpha is the frame's
+    alpha channel, row by row (fw bytes each). Crop only when the opaque part is exactly
+    the top-left 1/k of the frame (k = 2, 3), so shadows or holes never trigger it."""
+    right = bottom = 0
+    for y in range(fh):
+        n = len(alpha[y * fw:(y + 1) * fw].rstrip(b"\0"))
+        if n:
+            right, bottom = max(right, n), y + 1
+    if not right:
+        return None  # nothing drawn yet: can't tell
+    for k in (2, 3):
+        if abs(right - fw / k) <= 2 and abs(bottom - fh / k) <= 2:
+            return 0, 0, round(fw / k), round(fh / k)
+    return None
+
+
 _GDK_FORMAT = {
     GstVideo.VideoFormat.BGRX: Gdk.MemoryFormat.B8G8R8X8,
     GstVideo.VideoFormat.BGRA: Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
@@ -168,7 +187,9 @@ class Stream(GObject.Object):
         self.active = True        # on the stage: full rate. off: paused, occasional snapshot
         self._one_shot = False
         self._pending: Gdk.Texture | None = None
-        self._crop: tuple[int, int, int, int] | None = None
+        self._crop: tuple[int, int, int, int] | None = None   # from the crop meta
+        self._pad: tuple[int, int, int, int] | None = None    # from padded_crop
+        self._probe = 0  # frames left to check for GNOME's padding (after a size change)
         self._scheduled = False
         self._caps = None
         self._info = None
@@ -209,6 +230,7 @@ class Stream(GObject.Object):
             info = GstVideo.VideoInfo.new_from_caps(caps)
             self._caps, self._info = caps, info
             self._fmt = _GDK_FORMAT.get(info.finfo.format, Gdk.MemoryFormat.B8G8R8A8)
+            self._pad, self._probe = None, 10
         info, buf = self._info, sample.get_buffer()
         crop = frame_crop(buf, info.width, info.height)
         if crop != self._crop:
@@ -265,12 +287,28 @@ class Stream(GObject.Object):
                 return GLib.SOURCE_REMOVE
         if tex is not None and self.alive:
             self._got_frame = True
-            self.paintable.set_texture(tex, self._crop)
+            if self._probe and not self._crop:
+                self._probe_padding(tex)
+            self.paintable.set_texture(tex, self._crop or self._pad)
             self.emit("frame")
             if self._one_shot and not self.active:
                 self._one_shot = False
                 self.pipeline.set_state(Gst.State.PAUSED)
         return GLib.SOURCE_REMOVE
+
+    def _probe_padding(self, tex: Gdk.Texture) -> None:
+        w, h = tex.get_width(), tex.get_height()
+        dl = Gdk.TextureDownloader.new(tex)
+        dl.set_format(Gdk.MemoryFormat.A8R8G8B8)
+        data, stride = dl.download_bytes()
+        data = data.get_data()
+        alpha = data[0::4] if stride == w * 4 else b"".join(data[y * stride:y * stride + w * 4:4] for y in range(h))
+        if any(alpha):
+            self._probe = 0
+            self._pad = padded_crop(alpha, w, h)
+            print(f"{self.src_id}: frame {w}x{h}, padding crop {self._pad}", flush=True)
+        else:
+            self._probe -= 1  # blank frame: look again at the next one
 
     def set_active(self, on: bool) -> None:
         if not self.alive or on == self.active:
