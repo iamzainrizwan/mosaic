@@ -153,7 +153,7 @@ class Ctx:
                 except GLib.Error as e:
                     self.toast(f"couldn't open {sess.names[i]}: {e.message}")
                     continue
-                st = Stream(sess.src_id(i), fd, node_id)
+                st = Stream(sess.src_id(i), fd, node_id, props.get("size"))
                 os.close(fd)
                 st.connect("frame", self._on_frame)
                 st.connect("ended", self._on_ended)

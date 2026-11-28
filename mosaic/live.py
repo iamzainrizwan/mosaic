@@ -79,23 +79,61 @@ def frame_crop(buf, fw: int, fh: int) -> tuple[int, int, int, int] | None:
     return x, y, w, h
 
 
-def padded_crop(alpha: bytes, fw: int, fh: int) -> tuple[int, int, int, int] | None:
-    """Spot GNOME 46's padded X11 casts from the pixels: on a fractionally scaled monitor
+def _blank_outside(ch: bytes, fw: int, fh: int, w: int, h: int) -> bool:
+    """True if channel ch (fw bytes per row) is zero everywhere outside the top-left w x h."""
+    if ch[h * fw:].strip(b"\0"):
+        return False
+    return not any(ch[y * fw + w:(y + 1) * fw].strip(b"\0") for y in range(h))
+
+
+def padded_crop(px: bytes, fw: int, fh: int, has_alpha: bool = True,
+                size: tuple[int, int] | None = None) -> tuple[int, int, int, int] | None:
+    """Spot GNOME 46's padded X11 casts from the pixels: on a fractionally scaled setup
     an XWayland window comes in a frame ceil(scale) times its size, drawn unscaled in the
-    top-left corner with the rest transparent, and no crop meta. alpha is the frame's
-    alpha channel, row by row (fw bytes each). Crop only when the opaque part is exactly
-    the top-left 1/k of the frame (k = 2, 3), so shadows or holes never trigger it."""
-    right = bottom = 0
-    for y in range(fh):
-        n = len(alpha[y * fw:(y + 1) * fw].rstrip(b"\0"))
-        if n:
-            right, bottom = max(right, n), y + 1
+    top-left corner with the rest blank, and no crop meta. px is the frame as A8R8G8B8,
+    row by row (fw * 4 bytes each); size is the window size the portal reported, which
+    goes stale once the window is resized.
+
+    Crop to size when the frame is k times it (k = 2, 3), otherwise to the top-left
+    1/k of the frame, if everything outside that is transparent. Casts without alpha
+    (BGRx) pad with black instead, which a dark window can also be, so for those the
+    frame must match the portal's size too. Last resort: the opaque part is the top-left 1/k
+    within 2px, so shadows or holes never trigger it."""
+    alpha = px[0::4]
+    cands = [(min(size[0], fw), min(size[1], fh), True) for k in (2, 3)
+             if size and abs(fw - k * size[0]) <= 2 and abs(fh - k * size[1]) <= 2]
+    for sw, sh, sized in cands or [(round(fw / k), round(fh / k), False) for k in (3, 2)]:
+        if has_alpha:
+            if _blank_outside(alpha, fw, fh, sw, sh):
+                return 0, 0, sw, sh
+        elif sized and all(_blank_outside(px[i::4], fw, fh, sw, sh) for i in (1, 2, 3)):
+            return 0, 0, sw, sh
+    if not has_alpha:
+        return None
+    right, bottom = opaque_extent(alpha, fw, fh)
     if not right:
         return None  # nothing drawn yet: can't tell
     for k in (2, 3):
         if abs(right - fw / k) <= 2 and abs(bottom - fh / k) <= 2:
             return 0, 0, round(fw / k), round(fh / k)
     return None
+
+
+def frame_blank(px: bytes, has_alpha: bool) -> bool:
+    """True if nothing is drawn yet (all transparent, or all black without alpha)."""
+    if has_alpha:
+        return not px.strip(b"\0")
+    return not any(px[i::4].strip(b"\0") for i in (1, 2, 3))
+
+
+def opaque_extent(alpha: bytes, fw: int, fh: int) -> tuple[int, int]:
+    """Right and bottom edge of the non-transparent part of the frame (0, 0 if none)."""
+    right = bottom = 0
+    for y in range(fh):
+        n = len(alpha[y * fw:(y + 1) * fw].rstrip(b"\0"))
+        if n:
+            right, bottom = max(right, n), y + 1
+    return right, bottom
 
 
 _GDK_FORMAT = {
@@ -179,9 +217,10 @@ class Stream(GObject.Object):
         "ended": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
-    def __init__(self, src_id: str, fd: int, node_id: int) -> None:
+    def __init__(self, src_id: str, fd: int, node_id: int, size: tuple[int, int] | None = None) -> None:
         super().__init__()
         self.src_id = src_id
+        self.size = tuple(size) if size and len(size) == 2 else None  # window size from the portal
         self.paintable = LivePaintable()
         self.alive = True
         self.active = True        # on the stage: full rate. off: paused, occasional snapshot
@@ -302,13 +341,17 @@ class Stream(GObject.Object):
         dl.set_format(Gdk.MemoryFormat.A8R8G8B8)
         data, stride = dl.download_bytes()
         data = data.get_data()
-        alpha = data[0::4] if stride == w * 4 else b"".join(data[y * stride:y * stride + w * 4:4] for y in range(h))
-        if any(alpha):
-            self._probe = 0
-            self._pad = padded_crop(alpha, w, h)
-            print(f"{self.src_id}: frame {w}x{h}, padding crop {self._pad}", flush=True)
-        else:
-            self._probe -= 1  # blank frame: look again at the next one
+        px = data if stride == w * 4 else b"".join(data[y * stride:y * stride + w * 4] for y in range(h))
+        has_alpha = self._info.finfo.name != "BGRx"
+        if frame_blank(px, has_alpha):
+            self._probe -= 1  # nothing drawn yet: look again at the next one
+            return
+        self._pad = padded_crop(px, w, h, has_alpha, self.size)
+        # a half-painted first frame can hide the padding: keep looking for a few frames
+        self._probe = 0 if self._pad else self._probe - 1
+        if self._pad or not self._probe:
+            print(f"{self.src_id}: frame {w}x{h} ({self._info.finfo.name}), window {self.size}, "
+                  f"opaque {opaque_extent(px[0::4], w, h)}, padding crop {self._pad}", flush=True)
 
     def set_active(self, on: bool) -> None:
         if not self.alive or on == self.active:
