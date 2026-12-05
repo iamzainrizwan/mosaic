@@ -269,6 +269,11 @@ class Stream(GObject.Object):
             self._pad, self._probe = None, 10
             self._bars = self._bars_seen = None
         info, buf = self._info, sample.get_buffer()
+        if buf.n_memory() == 0 or buf.get_size() == 0:
+            # mutter couldn't capture the window this time (e.g. it's still mapping): skip the
+            # frame. Rebuilding on plain memory here asks mutter for a CPU copy of the same
+            # window, which crashes GNOME 46's shell.
+            return Gst.FlowReturn.OK
         crop = frame_crop(buf, info.width, info.height)
         if crop != self._crop:
             print(f"{self.src_id}: frame {info.width}x{info.height}, window region {crop}", flush=True)
@@ -319,6 +324,9 @@ class Stream(GObject.Object):
             try:
                 tex = self._dmabuf_texture(tex)
             except (GLib.Error, KeyError, TypeError) as e:
+                if self._got_frame:  # GPU frames worked before: drop this one, don't switch modes
+                    print(f"{self.src_id}: skipped a GPU frame ({e})", flush=True)
+                    return GLib.SOURCE_REMOVE
                 print(f"{self.src_id}: GPU frames unavailable ({e}), using plain memory", flush=True)
                 self._fall_back()
                 return GLib.SOURCE_REMOVE

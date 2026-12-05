@@ -9,6 +9,7 @@
 import Cairo from 'cairo';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
@@ -90,6 +91,8 @@ export default class MosaicWindows extends Extension {
                 buffer: [b.width, b.height],
                 scale: global.display.get_monitor_scale(w.get_monitor()),
                 minimized: w.minimized,
+                // dialogs, pickers and popups: mosaic leaves these alone
+                normal: w.get_window_type() === Meta.WindowType.NORMAL && !w.get_transient_for(),
             });
         }
         return JSON.stringify(out);

@@ -38,13 +38,16 @@ No build step, linter or dependency file.
   `mutter.WindowCast` per window: `org.gnome.Mutter.ScreenCast` CreateSession →
   RecordWindow(window-id) → Start → `PipeWireStreamAdded` gives the node, and
   `pipewiresrc path=<node>` reads it from the session's PipeWire daemon. No portal or
-  picker. Mosaic's own windows are skipped by app id and title. Without the extension
+  picker. Mosaic's own windows are skipped by app id and title, and so are dialogs and
+  transients (the extension's `normal` flag). A new window is only captured once it has
+  been open with a real size for `SETTLE_SECONDS`: recording a short-lived window (a
+  screenshare picker) can crash GNOME 46's shell in mutter's CPU-copy path. Without the extension
   nothing is captured (a toast says so).
 - `live.py`: `Stream` = one `pipewiresrc ! appsink` pipeline feeding a `LivePaintable`
   that the pool card, editor canvas and output canvas all draw (one copy per frame).
   Pipeline modes are tried in order, falling back on error before the first frame:
   DMA-BUF on the GPU (`Gdk.DmabufTextureBuilder`, linear modifier) → plain-memory
-  BGRx/BGRA → `videoconvert`. Frames arrive on the GStreamer thread; textures are built
+  BGRx/BGRA → `videoconvert`. Empty buffers (mutter failed to capture) are skipped, never a reason to fall back. Frames arrive on the GStreamer thread; textures are built
   on the main thread via `GLib.idle_add`. Capped at `MAX_FPS`, dropped before any copy.
   Off-stage streams are PAUSED and grab a one-shot frame every 5s for thumbnails.
   Per-window black-bar trimming (`Window.trim`) re-measures about once a second and

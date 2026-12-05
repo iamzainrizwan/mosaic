@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 
 import gi
 
@@ -39,6 +40,7 @@ def open_windows() -> list[dict] | None:
 
 
 POLL_SECONDS = 2
+SETTLE_SECONDS = 3  # a new window must stay open this long before it's captured
 OWN_TITLES = ("mosaic", "mosaic output")
 
 CSS = """
@@ -65,6 +67,8 @@ class Ctx:
         self.on_stage = []    # callbacks(), after a saved change that may reshape the stage
         self.on_names = []    # callbacks(), when window titles change
         self._warned = False
+        self._seen: dict[int, float] = {}  # window id -> when it first showed up with a real size
+        self._first_poll = True
         self.toast = lambda msg: print(msg, file=sys.stderr)
         GLib.timeout_add_seconds(5, self._refresh_thumbs)
 
@@ -128,7 +132,9 @@ class Ctx:
             return GLib.SOURCE_CONTINUE
         self._warned = False
         wins = [w for w in wins if w.get("app_id") != f"{APP_ID}.desktop"  # not our own windows,
-                and w.get("title") not in OWN_TITLES]                       # even when not installed
+                and w.get("title") not in OWN_TITLES                        # even when not installed
+                and w.get("normal", True)]  # no dialogs, pickers or popups
+        wins = self._settled(wins)
         before = {w.src for w in self.state.windows}
         if self.state.sync(wins):
             if {w.src for w in self.state.windows} != before:
@@ -149,6 +155,28 @@ class Ctx:
             if st and size and all(size):
                 st.size = tuple(size)  # for spotting GNOME's padding (it's 0x0 while a window maps)
         return GLib.SOURCE_CONTINUE
+
+    def _settled(self, wins: list[dict]) -> list[dict]:
+        """Only windows that have been open, with a real size, for SETTLE_SECONDS. Short-lived
+        windows (a screenshare picker, a sharing bar) never get captured: recording one that
+        vanishes or is still mapping can crash GNOME 46's shell. Windows already open when
+        mosaic starts count as settled."""
+        now, out = time.monotonic(), []
+        seen = {}
+        for w in wins:
+            if model.src_of(w["id"]) in self.casts:  # already captured: keep it
+                seen[w["id"]] = self._seen.get(w["id"], 0.0)
+                out.append(w)
+                continue
+            size = w.get("frame")
+            if not (size and all(size)):
+                continue  # 0x0 while it maps
+            first = self._seen.get(w["id"], 0.0 if self._first_poll else now)
+            seen[w["id"]] = first
+            if now - first >= SETTLE_SECONDS:
+                out.append(w)
+        self._seen, self._first_poll = seen, False
+        return out
 
     def _capture(self, src: str, w: dict) -> None:
         def on_node(node: int) -> None:
