@@ -1,10 +1,11 @@
 """Headless tests for layout maths and persistence: python3 -m unittest"""
+import json
 import os
 import tempfile
 import unittest
 
 from mosaic import model
-from mosaic.model import CANVAS_H, CANVAS_W, Layout, Session, State, Tile
+from mosaic.model import CANVAS_H, CANVAS_W, Layout, State, Tile, Window
 
 
 class Geometry(unittest.TestCase):
@@ -66,29 +67,69 @@ class Geometry(unittest.TestCase):
         self.assertEqual(lay.hit(1500, 900), -1)
 
 
-class LookMatching(unittest.TestCase):
-    def test_picks_closest_one_to_one(self):
-        n = model.THUMB_W * model.THUMB_H
-        dark, light, mid = [20] * n, [230] * n, [120] * n
-        thumbs = [("meet", dark), ("desmos", light), ("paper", mid)]
-        got = model.match_by_look({"s:0": [25] * n, "s:1": [225] * n}, thumbs)
-        self.assertEqual(got, {"s:0": "meet", "s:1": "desmos"})
+def win(i, title, app="app.desktop"):
+    return {"id": i, "title": title, "app_id": app}
 
-    def test_refuses_when_unsure(self):
-        n = model.THUMB_W * model.THUMB_H
-        thumbs = [("a", [100] * n), ("b", [102] * n)]
-        self.assertEqual(model.match_by_look({"s:0": [101] * n}, thumbs), {})  # too close to call
-        self.assertEqual(model.match_by_look({"s:0": [250] * n}, [("a", [0] * n)]), {})  # too different
+
+class Windows(unittest.TestCase):
+    def test_new_windows_get_records_titles_follow(self):
+        st = State()
+        self.assertTrue(st.sync([win(1, "notes"), win(2, "deck.pptx")]))
+        self.assertEqual([w.src for w in st.windows], ["w1", "w2"])
+        st.sync([win(1, "notes (edited)"), win(2, "deck.pptx")])
+        self.assertEqual(st.name_of("w1"), "notes (edited)")
+        st.rename("w1", "inkpad")
+        st.sync([win(1, "notes again"), win(2, "deck.pptx")])
+        self.assertEqual(st.name_of("w1"), "inkpad")          # renames stick
+
+    def test_closed_unused_windows_are_forgotten(self):
+        st = State()
+        st.sync([win(1, "a"), win(2, "b")])
+        st.layout().tiles.append(Tile("w2", 0, 0, 10, 10))
+        st.sync([])
+        self.assertEqual([w.src for w in st.windows], ["w2"])  # kept: a tile uses it
+
+    def test_reopened_window_takes_over_by_title(self):
+        st = State()
+        st.sync([win(1, "deck.pptx", "onlyoffice.desktop")])
+        st.layout().tiles.append(Tile("w1", 0, 0, 10, 10))
+        st.window("w1").trim = True
+        st.sync([])
+        st.sync([win(7, "other.pptx", "onlyoffice.desktop"), win(8, "deck.pptx", "onlyoffice.desktop")])
+        self.assertEqual(st.layout().tiles[0].src, "w8")
+        self.assertTrue(st.window("w8").trim)
+
+    def test_reopened_app_takes_over_by_similar_title(self):
+        st = State()
+        st.sync([win(1, "week13.pptx", "onlyoffice.desktop"), win(2, "music", "spotify.desktop")])
+        st.layout().tiles.append(Tile("w1", 0, 0, 10, 10))
+        st.sync([])
+        st.sync([win(4, "ONLYOFFICE", "onlyoffice.desktop")])       # start page: not it
+        self.assertEqual(st.layout().tiles[0].src, "w1")
+        st.sync([win(4, "ONLYOFFICE", "onlyoffice.desktop"), win(5, "week14.pptx", "onlyoffice.desktop")])
+        self.assertEqual(st.layout().tiles[0].src, "w5")
+        self.assertEqual(st.name_of("w5"), "week14.pptx")
+
+    def test_portal_sessions_migrate_by_title(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "state.json")
+            with open(p, "w") as f:
+                json.dump({"sessions": [{"id": "abc", "token": "t", "names": ["deck.pptx"], "hidden": [],
+                                         "trim": [0]}],
+                           "layouts": [{"id": "L", "name": "x", "tiles": [
+                               {"src": "abc:0", "x": 0, "y": 0, "w": 10, "h": 10}]}],
+                           "current": "L"}, f)
+            st = State.load(p)
+        st.sync([win(3, "deck.pptx", "onlyoffice.desktop")])
+        self.assertEqual(st.layout().tiles[0].src, "w3")
+        self.assertTrue(st.window("w3").trim)
 
 
 class Persistence(unittest.TestCase):
     def test_roundtrip_and_layout_ops(self):
         st = State()
-        s = Session(names=["desmos"])
-        st.sessions.append(s)
-        st.rename(s.src_id(2), "paper")
-        self.assertEqual(s.names, ["desmos", "window 2", "paper"])
-        st.layout().tiles.append(Tile(s.src_id(0), 1, 2, 3, 4))
+        st.sync([win(1, "desmos")])
+        st.layout().tiles.append(Tile("w1", 1, 2, 3, 4))
         dup = st.add_layout(copy_from=st.layout())
         self.assertEqual(st.current, dup.id)
         dup.tiles[0].x = 99
@@ -98,7 +139,7 @@ class Persistence(unittest.TestCase):
             st.save(p)
             back = State.load(p)
         self.assertEqual(back.current, dup.id)
-        self.assertEqual(back.name_of(s.src_id(0)), "desmos")
+        self.assertEqual(back.name_of("w1"), "desmos")
         self.assertEqual(back.layouts[1].tiles[0].x, 99)
         back.delete_layout(dup.id)
         self.assertEqual(back.current, back.layouts[0].id)
@@ -175,12 +216,12 @@ class BlackBars(unittest.TestCase):
         self.assertEqual(model.trim_bars(region, (400, 250, 200, 100)), region)  # mostly dark
         self.assertEqual(model.trim_bars(region, None), region)
 
-    def test_session_trim_survives_save(self):
+    def test_window_trim_survives_save(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "s.json")
-            st = State(sessions=[Session(id="abc", trim=[1])])
+            st = State(windows=[Window("w1", trim=True)])
             st.save(p)
-            self.assertEqual(State.load(p).sessions[0].trim, [1])
+            self.assertTrue(State.load(p).windows[0].trim)
 
 if __name__ == "__main__":
     unittest.main()

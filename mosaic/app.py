@@ -9,62 +9,37 @@ from __future__ import annotations
 import json
 import os
 import sys
-import time
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Pango", "1.0")
-gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from . import model  # noqa: E402
 from .canvas import Canvas  # noqa: E402
-from .live import Stream, pixbuf_grey  # noqa: E402
-from .portal import ScreenCast  # noqa: E402
+from .live import Stream  # noqa: E402
+from .mutter import WindowCast  # noqa: E402
 
 APP_ID = "io.github.iamzainrizwan.mosaic"
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 
 
-PORTAL_LOG = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "mosaic", "portal.log")
-
-
-def title_of(props: dict) -> str:
-    """A window name from the portal's stream props, if GNOME ever sends one."""
-    for key in ("title", "window_title", "name", "app_name", "app_id"):
-        v = props.get(key)
-        if isinstance(v, str) and v.strip():
-            return v.strip()
-    return ""
-
-
-def open_windows(thumbs: bool = False) -> list[dict]:
-    """Open windows from the mosaic-windows shell extension ([] if it isn't enabled)."""
+def open_windows() -> list[dict] | None:
+    """Open windows from the mosaic-windows shell extension (None if it isn't running)."""
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         v = bus.call_sync("org.gnome.Shell", "/io/github/iamzainrizwan/Mosaic",
-                          "io.github.iamzainrizwan.Mosaic",
-                          "GetWindowsWithThumbs" if thumbs else "GetWindows", None,
+                          "io.github.iamzainrizwan.Mosaic", "GetWindows", None,
                           GLib.VariantType("(s)"), Gio.DBusCallFlags.NONE, 3000, None)
         return json.loads(v.unpack()[0])
     except (GLib.Error, ValueError):
-        return []
+        return None
 
 
-def log_portal_reply(streams, restoring: bool) -> None:
-    """Record exactly what the portal hands back per stream (to see what naming info exists)."""
-    entry = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "restoring": restoring,
-             "streams": [{"node_id": n, "props": p} for n, p in streams]}
-    line = json.dumps(entry, default=repr)
-    print("portal reply:", line, file=sys.stderr)
-    try:
-        os.makedirs(os.path.dirname(PORTAL_LOG), exist_ok=True)
-        with open(PORTAL_LOG, "a") as f:
-            f.write(line + "\n")
-    except OSError:
-        pass
+POLL_SECONDS = 2
+OWN_TITLES = ("mosaic", "mosaic output")
 
 CSS = """
 .poolcard { padding: 8px; border-radius: 10px; background: alpha(currentColor, 0.06); }
@@ -81,13 +56,15 @@ class Ctx:
     def __init__(self) -> None:
         self.state = model.State.load()
         self.streams: dict[str, Stream] = {}
-        self.casts: dict[str, ScreenCast] = {}
+        self.casts: dict[str, WindowCast] = {}
         self.selected = -1
         self.canvases: list[Canvas] = []
         self.on_select = []   # callbacks()
         self.on_pool = []     # callbacks()
         self.on_layouts = []  # callbacks()
         self.on_stage = []    # callbacks(), after a saved change that may reshape the stage
+        self.on_names = []    # callbacks(), when window titles change
+        self._warned = False
         self.toast = lambda msg: print(msg, file=sys.stderr)
         GLib.timeout_add_seconds(5, self._refresh_thumbs)
 
@@ -135,89 +112,105 @@ class Ctx:
         for cb in self.on_pool:
             cb()
 
-    # ---- capture sessions ----
-    def start_session(self, sess: model.Session, restoring: bool) -> None:
-        cast = ScreenCast()
-        self.casts[sess.id] = cast
+    # ---- capture: every open window, straight from GNOME ----
+    def start_polling(self) -> None:
+        self.poll()
+        GLib.timeout_add_seconds(POLL_SECONDS, self.poll)
 
-        def ready(streams, open_remote, token):
-            sess.token = token or sess.token
-            log_portal_reply(streams, restoring)
-            unnamed = []
-            for i, (node_id, props) in enumerate(streams):
-                while len(sess.names) <= i:
-                    title = title_of(props)
-                    sess.names.append(title or f"window {self.state.next_window_number()}")
-                    if not title:
-                        unnamed.append(sess.src_id(len(sess.names) - 1))
-                if i in sess.hidden:
-                    continue
-                try:
-                    fd = open_remote()  # one pipewire connection per window
-                except GLib.Error as e:
-                    self.toast(f"couldn't open {sess.names[i]}: {e.message}")
-                    continue
-                st = Stream(sess.src_id(i), fd, node_id, props.get("size"))
-                os.close(fd)
-                st.set_trim(i in sess.trim)
-                st.connect("frame", self._on_frame)
-                st.connect("ended", self._on_ended)
-                self.streams[st.src_id] = st
-            if sess not in self.state.sessions:
-                self.state.sessions.append(sess)
-            self.state.save()
+    def poll(self) -> bool:
+        """Pick up windows that opened, drop ones that closed, follow title changes."""
+        wins = open_windows()
+        if wins is None:
+            if not self._warned:
+                self._warned = True
+                self.toast("can't see your windows: enable the mosaic shell extension "
+                           "(./install.sh, then log out and back in)")
+            return GLib.SOURCE_CONTINUE
+        self._warned = False
+        wins = [w for w in wins if w.get("app_id") != f"{APP_ID}.desktop"  # not our own windows,
+                and w.get("title") not in OWN_TITLES]                       # even when not installed
+        before = {w.src for w in self.state.windows}
+        if self.state.sync(wins):
+            if {w.src for w in self.state.windows} != before:
+                self.state.save()
+                self.pool_changed()
+            else:
+                self.redraw()
+                for cb in self.on_names:
+                    cb()
+        live = {model.src_of(w["id"]): w for w in wins}
+        for src in list(self.casts):
+            if src not in live:
+                self._drop(src)
+        for src, w in live.items():
+            if src not in self.casts and not self.state.window(src).hidden:
+                self._capture(src, w)
+            st, size = self.streams.get(src), w.get("frame")
+            if st and size and all(size):
+                st.size = tuple(size)  # for spotting GNOME's padding (it's 0x0 while a window maps)
+        return GLib.SOURCE_CONTINUE
+
+    def _capture(self, src: str, w: dict) -> None:
+        def on_node(node: int) -> None:
+            if src in self.streams or src not in self.casts:
+                return
+            size = w.get("frame")
+            st = Stream(src, node, size if size and all(size) else None)
+            rec = self.state.window(src)
+            st.set_trim(bool(rec and rec.trim))
+            st.connect("frame", self._on_frame)
+            st.connect("ended", self._on_ended)
+            self.streams[src] = st
             self.pool_changed()
-            if unnamed:
-                self._name_when_ready(unnamed)
 
-        def fail(msg, cancelled):
-            if restoring and cancelled:  # picker came up instead of a silent restore: give up on it
-                return self._drop_session(sess)
-            self.casts.pop(sess.id, None)
-            what = ", ".join(sess.names) or "those windows"
-            self.toast(f"couldn't reconnect {what}: add them again" if restoring else msg)
+        def on_end(msg: str) -> None:
+            if src in self.casts:
+                print(f"{src}: capture ended ({msg})", file=sys.stderr)
+                self._drop(src)
 
-        cast.start(sess.token if restoring else "", ready, fail)
+        self.casts[src] = cast = WindowCast(w["id"], on_node, on_end)
+        cast.start()
 
-    def add_windows(self) -> None:
-        self.start_session(model.Session(), restoring=False)
-
-    def restore_all(self) -> None:
-        """Reconnect saved sessions. Silent when GNOME still recognises the windows;
-        otherwise the picker shows, and cancelling it drops that session."""
-        for sess in list(self.state.sessions):
-            if sess.token:
-                self.start_session(sess, restoring=True)
-
-    def _drop_session(self, sess: model.Session) -> None:
-        cast = self.casts.pop(sess.id, None)
+    def _drop(self, src: str) -> None:
+        cast = self.casts.pop(src, None)
         if cast:
             cast.close()
-        if sess in self.state.sessions:
-            self.state.sessions.remove(sess)
-        self.state.save()
+        st = self.streams.pop(src, None)
+        if st:
+            st.stop()
+            self.pool_changed()
 
-    def _drop_if_dead(self, sid: str) -> None:
-        """Forget a session once none of its windows are captured any more."""
-        sess = self.state.session(sid)
-        if sess and all(sess.src_id(k) not in self.streams for k in range(len(sess.names))):
-            self._drop_session(sess)
+    def hide(self, src: str) -> None:
+        """Take a window out of the pool (until it closes, or it's brought back)."""
+        rec = self.state.window(src)
+        if rec:
+            rec.hidden = True
+            self.state.save()
+        self._drop(src)
+        self.pool_changed()
+
+    def unhide(self, src: str) -> None:
+        rec = self.state.window(src)
+        if rec:
+            rec.hidden = False
+            self.state.save()
+        self.poll()
+        self.pool_changed()
+
+    def shutdown(self) -> None:
+        for src in list(self.casts):
+            self._drop(src)
 
     def trimmed(self, src: str) -> bool:
-        sid, _, i = src.partition(":")
-        sess = self.state.session(sid)
-        return bool(sess and i.isdigit() and int(i) in sess.trim)
+        rec = self.state.window(src)
+        return bool(rec and rec.trim)
 
     def set_trim(self, src: str, on: bool) -> None:
         """Turn black-bar trimming on or off for one window (remembered across restarts)."""
-        sid, _, i = src.partition(":")
-        sess = self.state.session(sid)
-        if not sess or not i.isdigit() or (int(i) in sess.trim) == on:
+        rec = self.state.window(src)
+        if not rec or rec.trim == on:
             return
-        if on:
-            sess.trim.append(int(i))
-        else:
-            sess.trim.remove(int(i))
+        rec.trim = on
         st = self.streams.get(src)
         if st:
             st.set_trim(on)
@@ -226,46 +219,6 @@ class Ctx:
     def aspect_of(self, t: model.Tile) -> float:
         st = self.streams.get(t.src)
         return st.paintable.aspect() if st and st.paintable.tex is not None else t.w / t.h
-
-    def forget(self, src: str) -> None:
-        st = self.streams.pop(src, None)
-        if st:
-            st.stop()
-        sid, _, i = src.partition(":")
-        sess = self.state.session(sid)
-        if sess and i.isdigit() and int(i) not in sess.hidden:
-            sess.hidden.append(int(i))
-            self._drop_if_dead(sid)
-        self.state.save()
-        self.pool_changed()
-
-    def _name_when_ready(self, srcs: list[str], tries: int = 0) -> bool:
-        """Once the new captures have a frame, match them to open windows by how they look."""
-        live = [s for s in srcs if s in self.streams]
-        waiting = [s for s in live if self.streams[s].paintable.tex is None]
-        if waiting and tries < 12:  # up to ~6s for first frames
-            GLib.timeout_add(500, self._name_when_ready, srcs, tries + 1)
-            return GLib.SOURCE_REMOVE
-        try:
-            frames = {s: self.streams[s].grey_thumb(model.THUMB_W, model.THUMB_H) for s in live}
-            frames = {s: f for s, f in frames.items() if f}
-            thumbs = []
-            for w in open_windows(thumbs=True):
-                path, name = w.get("thumb"), (w.get("title") or w.get("app") or "").strip()
-                if path and name and w.get("app_id") != f"{APP_ID}.desktop":
-                    thumbs.append((name, pixbuf_grey(GdkPixbuf.Pixbuf.new_from_file_at_scale(
-                        path, model.THUMB_W, model.THUMB_H, False))))
-            names = model.match_by_look(frames, thumbs)
-        except (GLib.Error, ValueError, TypeError) as e:
-            print("naming by look failed:", e, file=sys.stderr)
-            return GLib.SOURCE_REMOVE
-        for src, name in names.items():
-            if self.state.name_of(src).startswith("window "):  # don't clobber a rename
-                self.state.rename(src, name)
-        if names:
-            self.state.save()
-            self.pool_changed()
-        return GLib.SOURCE_REMOVE
 
     def _on_frame(self, st: Stream) -> None:
         tiles = [t for t in self.state.layout().tiles if t.src == st.src_id]
@@ -284,10 +237,8 @@ class Ctx:
             self.redraw()
 
     def _on_ended(self, st: Stream) -> None:
-        self.streams.pop(st.src_id, None)
-        self.toast(f"{self.state.name_of(st.src_id)} was closed")
-        self._drop_if_dead(st.src_id.partition(":")[0])
-        self.pool_changed()
+        print(f"{st.src_id}: stream ended", file=sys.stderr)
+        self._drop(st.src_id)  # the next poll starts it again if the window is still open
 
 
 # ---------------------------------------------------------------- output window
@@ -387,10 +338,10 @@ class ControlWindow(Adw.ApplicationWindow):
         ctx.toast = lambda msg: self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(msg)))
 
         header = Adw.HeaderBar()
-        add = Gtk.Button(label="Add windows", tooltip_text="Pick one or more windows to capture")
-        add.add_css_class("suggested-action")
-        add.connect("clicked", lambda *_: ctx.add_windows())
-        header.pack_start(add)
+        self.hidden_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.hidden_btn = Gtk.MenuButton(label="hidden", popover=Gtk.Popover(child=self.hidden_list),
+                                         tooltip_text="Windows you took out of the pool: click one to bring it back")
+        header.pack_start(self.hidden_btn)
         header.pack_end(_icon_button("video-display-symbolic", "Show the output window (share that one)",
                                      output.present))
         sizes = Gtk.DropDown.new_from_strings([label for _k, label in OUTPUT_LABELS])
@@ -426,6 +377,7 @@ class ControlWindow(Adw.ApplicationWindow):
         ctx.on_pool.append(self._fill_pool)
         ctx.on_select.append(self._sync_tilebar)
         ctx.on_stage.append(self._mark_pool)
+        ctx.on_names.append(self._names_changed)
         self._fill_layouts()
         self._fill_pool()
         self._sync_tilebar()
@@ -654,12 +606,36 @@ class ControlWindow(Adw.ApplicationWindow):
         for src, card in self.cards.items():
             (card.add_css_class if src in on else card.remove_css_class)("onstage")
 
+    def _names_changed(self) -> None:
+        for src, label in self.card_labels.items():
+            name = self.ctx.state.name_of(src)
+            if label.get_label() != name:
+                label.set_label(name)
+                label.set_tooltip_text(name + "\n(double-click to rename)")
+        self._sync_tilebar()
+
+    def _fill_hidden(self) -> None:
+        while (c := self.hidden_list.get_first_child()) is not None:
+            self.hidden_list.remove(c)
+        hidden = [w for w in self.ctx.state.windows if w.hidden]
+        self.hidden_btn.set_visible(bool(hidden))
+        self.hidden_btn.set_label(f"hidden ({len(hidden)})")
+        for w in hidden:
+            b = Gtk.Button(label=w.label())
+            b.add_css_class("flat")
+            b.get_child().set_xalign(0)
+            b.get_child().set_ellipsize(Pango.EllipsizeMode.END)
+            b.get_child().set_max_width_chars(40)
+            b.connect("clicked", lambda _b, src=w.src: (self.hidden_btn.popdown(), self.ctx.unhide(src)))
+            self.hidden_list.append(b)
+
     def _fill_pool(self) -> None:
-        self.cards = {}
+        self._fill_hidden()
+        self.cards, self.card_labels = {}, {}
         while (c := self.pool.get_first_child()) is not None:
             self.pool.remove(c)
         if not self.ctx.streams:
-            empty = Gtk.Label(label="No windows yet. Open your apps, press “Add windows” and tick the ones you want.",
+            empty = Gtk.Label(label="waiting for windows: anything you open shows up here",
                               hexpand=True, wrap=True)
             empty.add_css_class("hint")
             self.pool.append(empty)
@@ -699,10 +675,11 @@ class ControlWindow(Adw.ApplicationWindow):
         dbl = Gtk.GestureClick()
         dbl.connect("pressed", lambda _g, n, *_: n == 2 and self._rename_card(name, src))
         name.add_controller(dbl)
+        self.card_labels[src] = name
         row.append(name)
         row.append(_icon_button("list-add-symbolic", "Add to this layout, on the right", lambda: self._add_tile(src)))
-        row.append(_icon_button("window-close-symbolic", "Stop capturing this window",
-                                lambda: self.ctx.forget(src)))
+        row.append(_icon_button("window-close-symbolic", "Hide this window from the pool",
+                                lambda: self.ctx.hide(src)))
         card.append(row)
         return card
 
@@ -768,12 +745,11 @@ class MosaicApp(Adw.Application):
         self.control.connect("close-request", lambda *_: self.quit() or False)
         output.present()
         self.control.present()
-        self.ctx.restore_all()
+        self.ctx.start_polling()
 
     def do_shutdown(self) -> None:
         if self.ctx:
-            for st in self.ctx.streams.values():
-                st.stop()
+            self.ctx.shutdown()
         Adw.Application.do_shutdown(self)
 
 

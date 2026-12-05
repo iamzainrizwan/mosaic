@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from difflib import SequenceMatcher
 from dataclasses import asdict, dataclass, field
 
 CANVAS_W, CANVAS_H = 1920, 1080
@@ -26,21 +27,28 @@ def config_path() -> str:
 
 
 @dataclass
-class Session:
-    """One xdg ScreenCast portal session = one pick of one or more windows."""
-    id: str = field(default_factory=_id)
-    token: str = ""                      # portal restore token, refreshed on every start
-    names: list[str] = field(default_factory=list)
-    hidden: list[int] = field(default_factory=list)  # stream indices the user forgot
-    trim: list[int] = field(default_factory=list)    # stream indices with black-bar trimming on
+class Window:
+    """A window mosaic knows about. src is "w<mutter window id>" while the window is open;
+    a closed one keeps its record while a tile still points at it, so the tile can move
+    over to the app's next window (see State.sync)."""
+    src: str
+    app_id: str = ""
+    title: str = ""
+    name: str = ""        # the user's rename; empty means use the title
+    trim: bool = False    # crop black bars off its edges
+    hidden: bool = False  # taken out of the pool by the user (for as long as it's open)
 
-    def src_id(self, i: int) -> str:
-        return f"{self.id}:{i}"
+    def label(self) -> str:
+        return self.name or self.title or "window"
+
+
+def src_of(window_id: int) -> str:
+    return f"w{window_id}"
 
 
 @dataclass
 class Tile:
-    src: str      # "<session id>:<stream index>"
+    src: str      # a Window's src
     x: float
     y: float
     w: float
@@ -71,7 +79,7 @@ class Layout:
 
 @dataclass
 class State:
-    sessions: list[Session] = field(default_factory=list)
+    windows: list[Window] = field(default_factory=list)
     layouts: list[Layout] = field(default_factory=lambda: [Layout(name="layout 1")])
     current: str = ""
     output: str = "1080"   # output window size: "1080", "720" or "full"
@@ -84,27 +92,72 @@ class State:
         self.current = self.layouts[0].id
         return self.layouts[0]
 
-    def session(self, sid: str) -> Session | None:
-        return next((s for s in self.sessions if s.id == sid), None)
+    def window(self, src: str) -> Window | None:
+        return next((w for w in self.windows if w.src == src), None)
 
     def name_of(self, src: str) -> str:
-        sid, _, i = src.partition(":")
-        s = self.session(sid)
-        if s and i.isdigit() and int(i) < len(s.names):
-            return s.names[int(i)]
-        return "window"
+        w = self.window(src)
+        return w.label() if w else "window"
 
     def rename(self, src: str, name: str) -> None:
-        sid, _, i = src.partition(":")
-        s = self.session(sid)
-        if s and i.isdigit():
-            i = int(i)
-            while len(s.names) <= i:
-                s.names.append(f"window {len(s.names) + 1}")
-            s.names[i] = name
+        w = self.window(src)
+        if w:
+            w.name = "" if name == w.title else name
 
-    def next_window_number(self) -> int:
-        return sum(len(s.names) for s in self.sessions) + 1
+    def on_tiles(self) -> set[str]:
+        return {t.src for l in self.layouts for t in l.tiles}
+
+    # ---- open windows ----
+    def sync(self, open_windows: list[dict]) -> bool:
+        """Bring the records up to date with the open windows (dicts with id, title, app_id
+        from the shell extension). A new window takes over a closed one's record, and so its
+        tiles, rename and trim, when it has the same title, or failing that when it's the
+        closest title from the same app (a deck reopened next week has a new title, but
+        the app's start page or an unrelated document is too different to count).
+        Closed windows no tile uses are forgotten. Returns True if anything changed."""
+        live = {src_of(w["id"]): w for w in open_windows}
+        dead = [r for r in self.windows if r.src not in live]
+        new = [src for src in live if self.window(src) is None]
+        changed = bool(new)
+
+        def take_over(rec: Window, src: str) -> None:
+            dead.remove(rec)
+            new.remove(src)
+            for l in self.layouts:
+                for t in l.tiles:
+                    if t.src == rec.src:
+                        t.src = src
+            rec.src, rec.hidden = src, False
+
+        for src in list(new):  # same title first, so it wins over a same-app guess
+            title, app = live[src].get("title") or "", live[src].get("app_id") or ""
+            rec = next((r for r in dead if r.title == title and r.app_id in ("", app)), None)
+            if rec is not None:
+                take_over(rec, src)
+        used = self.on_tiles()
+        guesses = []  # (similarity, record, new window) for closed windows still on tiles
+        for rec in dead:
+            for src in new:
+                app, title = live[src].get("app_id") or "", live[src].get("title") or ""
+                if rec.src in used and app and rec.app_id == app:
+                    sim = SequenceMatcher(None, rec.title, title).ratio()
+                    if sim >= 0.5:  # a deck vs the app's start page or some other document
+                        guesses.append((sim, rec, src))
+        for _sim, rec, src in sorted(guesses, key=lambda g: -g[0]):
+            if rec in dead and src in new:
+                take_over(rec, src)
+        for src in new:
+            self.windows.append(Window(src))
+        for src, w in live.items():
+            rec = self.window(src)
+            title, app = w.get("title") or "", w.get("app_id") or ""
+            if (rec.title, rec.app_id) != (title, app):
+                rec.title, rec.app_id, changed = title, app, True
+        used = self.on_tiles()
+        keep = [r for r in self.windows if r.src in live or r.src in used]
+        if len(keep) != len(self.windows):
+            self.windows, changed = keep, True
+        return changed
 
     # ---- layouts ----
     def add_layout(self, copy_from: Layout | None = None) -> Layout:
@@ -143,8 +196,12 @@ class State:
             st = cls()
             st.current = st.layouts[0].id
             return st
+        windows = [Window(**w) for w in d.get("windows", [])]
+        for sess in d.get("sessions", []):  # from the portal days: closed windows, by title
+            for i, name in enumerate(sess.get("names", [])):
+                windows.append(Window(f"{sess['id']}:{i}", title=name, trim=i in sess.get("trim", [])))
         st = cls(
-            sessions=[Session(**s) for s in d.get("sessions", [])],
+            windows=windows,
             layouts=[Layout(id=l["id"], name=l["name"], tiles=[Tile(**t) for t in l["tiles"]])
                      for l in d.get("layouts", [])] or [Layout(name="layout 1")],
             current=d.get("current", ""),
@@ -338,32 +395,3 @@ def trim_bars(region: tuple[int, int, int, int], box: tuple[int, int, int, int] 
     r = (x + w) - (bx + bw) if (x + w) - (bx + bw) >= min_bar else 0
     b = (y + h) - (by + bh) if (y + h) - (by + bh) >= min_bar else 0
     return x + l, y + t, w - l - r, h - t - b
-
-
-THUMB_W, THUMB_H = 64, 40
-
-
-def match_by_look(frames: dict[str, list[int]], thumbs: list[tuple[str, list[int]]],
-                  max_diff: float = 40.0, margin: float = 4.0) -> dict[str, str]:
-    """Name captures by comparing their first frame with each open window's thumbnail.
-
-    frames: src id -> THUMB_W*THUMB_H greyscale values; thumbs: (window name, same).
-    Greedy one-to-one on mean absolute difference; a capture only gets a name when
-    its best match is close (< max_diff) and clearly ahead of the runner-up (> margin)."""
-    def diff(a, b):
-        return sum(abs(x - y) for x, y in zip(a, b)) / max(1, len(a))
-
-    scored = []
-    for src, f in frames.items():
-        ds = sorted((diff(f, t), i) for i, (_n, t) in enumerate(thumbs) if len(t) == len(f))
-        if not ds or ds[0][0] > max_diff:
-            continue
-        if len(ds) > 1 and ds[1][0] - ds[0][0] < margin:
-            continue
-        scored.append((ds[0][0], src, ds[0][1]))
-    out, used = {}, set()
-    for _d, src, i in sorted(scored):
-        if i not in used and src not in out:
-            out[src] = thumbs[i][0]
-            used.add(i)
-    return out

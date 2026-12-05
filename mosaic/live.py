@@ -15,7 +15,6 @@ Cost control:
 from __future__ import annotations
 
 import ctypes
-import os
 import time
 
 import gi
@@ -40,13 +39,13 @@ _PLACEHOLDER.parse("#2a2c33")
 
 # GPU path: frames stay on the graphics card as DMA-BUFs and GTK draws them directly
 # (no CPU copy). Verified on GNOME 46 / PipeWire 1.0.5: linear layout, BGRA.
-_GPU = ("pipewiresrc fd={fd} path={node} do-timestamp=true keepalive-time=1000 "
+_GPU = ("pipewiresrc path={node} do-timestamp=true keepalive-time=1000 "
         "! video/x-raw(memory:DMABuf),format=(string){{BGRx,BGRA}} "
         "! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false")
-_FAST = ("pipewiresrc fd={fd} path={node} do-timestamp=true keepalive-time=1000 "
+_FAST = ("pipewiresrc path={node} do-timestamp=true keepalive-time=1000 "
          "! video/x-raw,format=(string){{BGRx,BGRA}} "
          "! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false")
-_SLOW = ("pipewiresrc fd={fd} path={node} do-timestamp=true keepalive-time=1000 "
+_SLOW = ("pipewiresrc path={node} do-timestamp=true keepalive-time=1000 "
          "! videoconvert ! video/x-raw,format=BGRA "
          "! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false")
 
@@ -93,13 +92,13 @@ def padded_crop(px: bytes, fw: int, fh: int, has_alpha: bool = True,
     """Spot GNOME 46's padded X11 casts from the pixels: on a fractionally scaled setup
     an XWayland window comes in a frame ceil(scale) times its size, drawn unscaled in the
     top-left corner with the rest blank, and no crop meta. px is the frame as A8R8G8B8,
-    row by row (fw * 4 bytes each); size is the window size the portal reported, which
+    row by row (fw * 4 bytes each); size is the window size GNOME reports, which
     goes stale once the window is resized.
 
     Crop to size when the frame is k times it (k = 2, 3), otherwise to the top-left
     1/k of the frame, if everything outside that is transparent. Casts without alpha
     (BGRx) pad with black instead, which a dark window can also be, so for those the
-    frame must match the portal's size too. Last resort: the opaque part is the top-left 1/k
+    frame must match GNOME's size too. Last resort: the opaque part is the top-left 1/k
     within 2px, so shadows or holes never trigger it."""
     alpha = px[0::4]
     cands = [(min(size[0], fw), min(size[1], fh), True) for k in (2, 3)
@@ -142,14 +141,6 @@ _GDK_FORMAT = {
     GstVideo.VideoFormat.BGRX: Gdk.MemoryFormat.B8G8R8X8,
     GstVideo.VideoFormat.BGRA: Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
 }
-
-
-def pixbuf_grey(pb) -> list[int]:
-    """Greyscale values of a small pixbuf, row by row."""
-    w, h, n, rs = pb.get_width(), pb.get_height(), pb.get_n_channels(), pb.get_rowstride()
-    px = pb.get_pixels()
-    return [(px[y * rs + x * n] * 3 + px[y * rs + x * n + 1] * 6 + px[y * rs + x * n + 2]) // 10
-            for y in range(h) for x in range(w)]
 
 
 class LivePaintable(GObject.Object, Gdk.Paintable):
@@ -219,10 +210,10 @@ class Stream(GObject.Object):
         "ended": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
-    def __init__(self, src_id: str, fd: int, node_id: int, size: tuple[int, int] | None = None) -> None:
+    def __init__(self, src_id: str, node_id: int, size: tuple[int, int] | None = None) -> None:
         super().__init__()
         self.src_id = src_id
-        self.size = tuple(size) if size and len(size) == 2 else None  # window size from the portal
+        self.size = tuple(size) if size and len(size) == 2 else None  # window size from GNOME
         self.paintable = LivePaintable()
         self.alive = True
         self.active = True        # on the stage: full rate. off: paused, occasional snapshot
@@ -244,7 +235,6 @@ class Stream(GObject.Object):
         self._last = 0.0
         self._got_frame = False
         self._node = node_id
-        self._spare_fd = os.dup(fd)  # dup'd again for each fallback rebuild
         self._mode = 0
         self.pipeline = None
         self._build()
@@ -254,8 +244,7 @@ class Stream(GObject.Object):
         return _MODES[self._mode] is _GPU
 
     def _build(self) -> None:
-        fd = os.dup(self._spare_fd)
-        self.pipeline = Gst.parse_launch(_MODES[self._mode].format(fd=fd, node=self._node))
+        self.pipeline = Gst.parse_launch(_MODES[self._mode].format(node=self._node))
         self.pipeline.get_by_name("sink").connect("new-sample", self._on_sample)
         bus = self.pipeline.get_bus()
         bus.add_signal_watch()
@@ -416,21 +405,6 @@ class Stream(GObject.Object):
         self._one_shot = False
         self.pipeline.set_state(Gst.State.PLAYING if on else Gst.State.PAUSED)
 
-    def grey_thumb(self, w: int, h: int) -> list[int] | None:
-        """Current frame squashed to w x h greyscale (for matching against window thumbnails)."""
-        tex = self.paintable.tex
-        if tex is None:
-            return None
-        from gi.repository import GdkPixbuf
-        dl = Gdk.TextureDownloader.new(tex)
-        dl.set_format(Gdk.MemoryFormat.R8G8B8A8)
-        data, stride = dl.download_bytes()
-        pb = GdkPixbuf.Pixbuf.new_from_bytes(data, GdkPixbuf.Colorspace.RGB, True, 8,
-                                             tex.get_width(), tex.get_height(), stride)
-        if self.paintable.crop:
-            pb = pb.new_subpixbuf(*self.paintable.crop)
-        return pixbuf_grey(pb.scale_simple(w, h, GdkPixbuf.InterpType.HYPER))
-
     def snapshot(self) -> None:
         """Grab a single fresh frame for a paused (off-stage) window's thumbnail."""
         if self.alive and not self.active and not self._one_shot:
@@ -458,6 +432,3 @@ class Stream(GObject.Object):
             GLib.source_remove(self._bars_recheck)
             self._bars_recheck = 0
         self._teardown()
-        if self._spare_fd is not None:
-            os.close(self._spare_fd)
-            self._spare_fd = None
