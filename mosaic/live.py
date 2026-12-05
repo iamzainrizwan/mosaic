@@ -29,6 +29,8 @@ gi.require_version("Graphene", "1.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GLib, GObject, Graphene, Gst, GstAllocators, GstVideo  # noqa: E402
 
+from .model import content_box, trim_bars  # noqa: E402
+
 Gst.init(None)
 
 MAX_FPS = 30
@@ -229,6 +231,12 @@ class Stream(GObject.Object):
         self._crop: tuple[int, int, int, int] | None = None   # from the crop meta
         self._pad: tuple[int, int, int, int] | None = None    # from padded_crop
         self._probe = 0  # frames left to check for GNOME's padding (after a size change)
+        self.trim = False  # crop solid black bars off the edges (letterboxed slideshows)
+        self._bars: tuple[int, int, int, int] | None = None  # region after trimming bars
+        self._bars_seen = None  # last measurement: a new one must repeat before it's used
+        self._bars_next = 0.0   # monotonic time of the next measurement
+        self._bars_recheck = 0  # GLib source confirming a new measurement on a still window
+        self._region = None     # crop before trimming, for the recheck
         self._scheduled = False
         self._caps = None
         self._info = None
@@ -270,6 +278,7 @@ class Stream(GObject.Object):
             self._caps, self._info = caps, info
             self._fmt = _GDK_FORMAT.get(info.finfo.format, Gdk.MemoryFormat.B8G8R8A8)
             self._pad, self._probe = None, 10
+            self._bars = self._bars_seen = None
         info, buf = self._info, sample.get_buffer()
         crop = frame_crop(buf, info.width, info.height)
         if crop != self._crop:
@@ -328,7 +337,10 @@ class Stream(GObject.Object):
             self._got_frame = True
             if self._probe and not self._crop:
                 self._probe_padding(tex)
-            self.paintable.set_texture(tex, self._crop or self._pad)
+            self._region = region = self._crop or self._pad
+            if self.trim and time.monotonic() >= self._bars_next:
+                self._measure_bars(tex, region)
+            self.paintable.set_texture(tex, (self._bars if self.trim else None) or region)
             self.emit("frame")
             if self._one_shot and not self.active:
                 self._one_shot = False
@@ -352,6 +364,47 @@ class Stream(GObject.Object):
         if self._pad or not self._probe:
             print(f"{self.src_id}: frame {w}x{h} ({self._info.finfo.name}), window {self.size}, "
                   f"opaque {opaque_extent(px[0::4], w, h)}, padding crop {self._pad}", flush=True)
+
+    def _measure_bars(self, tex: Gdk.Texture, region) -> None:
+        """Look for black bars about once a second. A result is only used once two
+        measurements in a row agree, so a fade or a slide transition doesn't make
+        the window jump around."""
+        self._bars_next = time.monotonic() + 1.0
+        w, h = tex.get_width(), tex.get_height()
+        region = region or (0, 0, w, h)
+        dl = Gdk.TextureDownloader.new(tex)
+        dl.set_format(Gdk.MemoryFormat.R8G8B8)  # transparent padding reads as black too
+        data, stride = dl.download_bytes()
+        bars = trim_bars(region, content_box(data.get_data(), stride, region))
+        bars = None if bars == region else bars
+        if bars == self._bars:
+            pass
+        elif bars == self._bars_seen:
+            self._bars = bars
+            print(f"{self.src_id}: black bars trimmed to {bars}", flush=True)
+        elif not self._bars_recheck:
+            # GNOME only sends frames when the window changes: on a still slide no frame
+            # would come to confirm this, so measure the same frame again in a second
+            self._bars_recheck = GLib.timeout_add(1100, self._recheck_bars)
+        self._bars_seen = bars
+
+    def _recheck_bars(self) -> bool:
+        self._bars_recheck = 0
+        tex = self.paintable.tex
+        if self.trim and self.alive and tex is not None:
+            self._measure_bars(tex, self._region)
+            self.paintable.set_texture(tex, self._bars or self._region)
+            self.emit("frame")
+        return GLib.SOURCE_REMOVE
+
+    def set_trim(self, on: bool) -> None:
+        self.trim, self._bars, self._bars_seen, self._bars_next = on, None, None, 0.0
+        tex = self.paintable.tex
+        if self.alive and tex is not None:
+            if on:
+                self._measure_bars(tex, self._region)
+            self.paintable.set_texture(tex, self._region)
+            self.emit("frame")
 
     def set_active(self, on: bool) -> None:
         if not self.alive or on == self.active:
@@ -401,6 +454,9 @@ class Stream(GObject.Object):
 
     def stop(self) -> None:
         self.alive = False
+        if self._bars_recheck:
+            GLib.source_remove(self._bars_recheck)
+            self._bars_recheck = 0
         self._teardown()
         if self._spare_fd is not None:
             os.close(self._spare_fd)

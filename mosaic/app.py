@@ -155,6 +155,7 @@ class Ctx:
                     continue
                 st = Stream(sess.src_id(i), fd, node_id, props.get("size"))
                 os.close(fd)
+                st.set_trim(i in sess.trim)
                 st.connect("frame", self._on_frame)
                 st.connect("ended", self._on_ended)
                 self.streams[st.src_id] = st
@@ -197,6 +198,30 @@ class Ctx:
         sess = self.state.session(sid)
         if sess and all(sess.src_id(k) not in self.streams for k in range(len(sess.names))):
             self._drop_session(sess)
+
+    def trimmed(self, src: str) -> bool:
+        sid, _, i = src.partition(":")
+        sess = self.state.session(sid)
+        return bool(sess and i.isdigit() and int(i) in sess.trim)
+
+    def set_trim(self, src: str, on: bool) -> None:
+        """Turn black-bar trimming on or off for one window (remembered across restarts)."""
+        sid, _, i = src.partition(":")
+        sess = self.state.session(sid)
+        if not sess or not i.isdigit() or (int(i) in sess.trim) == on:
+            return
+        if on:
+            sess.trim.append(int(i))
+        else:
+            sess.trim.remove(int(i))
+        st = self.streams.get(src)
+        if st:
+            st.set_trim(on)
+        self.state.save()
+
+    def aspect_of(self, t: model.Tile) -> float:
+        st = self.streams.get(t.src)
+        return st.paintable.aspect() if st and st.paintable.tex is not None else t.w / t.h
 
     def forget(self, src: str) -> None:
         st = self.streams.pop(src, None)
@@ -474,13 +499,36 @@ class ControlWindow(Adw.ApplicationWindow):
         self.tile_label = Gtk.Label(xalign=0, hexpand=True)
         self.tile_label.add_css_class("hint")
         bar.append(self.tile_label)
+        self.trim_btn = Gtk.ToggleButton(icon_name="zoom-fit-best-symbolic",
+                                         tooltip_text="Trim black bars off this window's edges")
+        self.trim_btn.add_css_class("flat")
+        self.trim_btn.connect("toggled", self._trim_toggled)
+
+        places = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        pop = Gtk.Popover(child=places)
+        for label, frac in model.PLACES:
+            b = Gtk.Button(label=label)
+            b.add_css_class("flat")
+            b.get_child().set_xalign(0)
+            b.connect("clicked", lambda _b, f=frac: (pop.popdown(), self._place(f)))
+            places.append(b)
+        place = Gtk.MenuButton(icon_name="view-dual-symbolic", popover=pop,
+                               tooltip_text="Put this window in a part of the stage")
+        place.add_css_class("flat")
+
         self.tile_btns = [
+            self.trim_btn,
+            place,
             _icon_button("go-top-symbolic", "Bring to front", self._front),
-            _icon_button("view-fullscreen-symbolic", "Fill the stage", self._fill),
             _icon_button("window-close-symbolic", "Remove from this layout (Delete)", self._remove),
         ]
         for b in self.tile_btns:
             bar.append(b)
+        bar.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL, margin_start=4, margin_end=4))
+        self.tile_all_btn = _icon_button("view-grid-symbolic",
+                                         "Tile every window on the stage, as big as they fit (T)",
+                                         self._tile_all)
+        bar.append(self.tile_all_btn)
         box.append(bar)
 
         self.preview = Canvas(self.ctx, editable=True)
@@ -510,6 +558,15 @@ class ControlWindow(Adw.ApplicationWindow):
                                   else "click a tile to select it")
         for b in self.tile_btns:
             b.set_sensitive(ok)
+        self.tile_all_btn.set_sensitive(bool(lay.tiles))
+        self._syncing = True
+        self.trim_btn.set_active(ok and self.ctx.trimmed(lay.tiles[i].src))
+        self._syncing = False
+
+    def _trim_toggled(self, btn) -> None:
+        lay, i = self._sel_tile()
+        if i >= 0 and not getattr(self, "_syncing", False):
+            self.ctx.set_trim(lay.tiles[i].src, btn.get_active())
 
     def _sel_tile(self):
         lay = self.ctx.state.layout()
@@ -523,12 +580,22 @@ class ControlWindow(Adw.ApplicationWindow):
             self.ctx.select(len(lay.tiles) - 1)
             self.ctx.changed()
 
-    def _fill(self) -> None:
+    def _place(self, frac) -> None:
         lay, i = self._sel_tile()
         if i >= 0:
             t = lay.tiles[i]
-            t.x, t.y, t.w, t.h = 0, 0, model.CANVAS_W, model.CANVAS_H
+            t.x, t.y, t.w, t.h = model.place_in(frac, self.ctx.aspect_of(t))
             self.ctx.changed()
+
+    def _tile_all(self) -> None:
+        lay = self.ctx.state.layout()
+        on_stage = [t for t in lay.tiles if t.x < model.CANVAS_W and t.x + t.w > 0
+                    and t.y < model.CANVAS_H and t.y + t.h > 0]  # parked tiles stay parked
+        tiles = [on_stage[k] for k in model.reading_order(on_stage)]
+        rects = model.tile_all([self.ctx.aspect_of(t) for t in tiles])
+        for t, r in zip(tiles, rects):
+            t.x, t.y, t.w, t.h = r
+        self.ctx.changed()
 
     def _remove(self) -> None:
         lay, i = self._sel_tile()
@@ -540,6 +607,9 @@ class ControlWindow(Adw.ApplicationWindow):
     def _key(self, _c, keyval, *_):
         if keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace) and self.preview.has_focus():
             self._remove()
+            return True
+        if keyval in (Gdk.KEY_t, Gdk.KEY_T) and self.preview.has_focus():
+            self._tile_all()
             return True
         return False
 

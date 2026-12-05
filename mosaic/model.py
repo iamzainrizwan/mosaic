@@ -31,6 +31,7 @@ class Session:
     token: str = ""                      # portal restore token, refreshed on every start
     names: list[str] = field(default_factory=list)
     hidden: list[int] = field(default_factory=list)  # stream indices the user forgot
+    trim: list[int] = field(default_factory=list)    # stream indices with black-bar trimming on
 
     def src_id(self, i: int) -> str:
         return f"{self.id}:{i}"
@@ -216,6 +217,115 @@ def fit_contain(pw: float, ph: float, w: float, h: float) -> tuple[float, float,
     k = min(w / pw, h / ph)
     dw, dh = pw * k, ph * k
     return (w - dw) / 2, (h - dh) / 2, dw, dh
+
+
+# ---- tiling ----
+
+# (label, region as fractions of the stage); a tile goes in as big as fits, centred
+PLACES = [
+    ("fill the stage", (0, 0, 1, 1)),
+    ("left half", (0, 0, 1 / 2, 1)),
+    ("right half", (1 / 2, 0, 1 / 2, 1)),
+    ("left two-thirds", (0, 0, 2 / 3, 1)),
+    ("right third", (2 / 3, 0, 1 / 3, 1)),
+    ("left third", (0, 0, 1 / 3, 1)),
+    ("right two-thirds", (1 / 3, 0, 2 / 3, 1)),
+]
+
+
+def place_in(frac: tuple[float, float, float, float], aspect: float) -> tuple[float, float, float, float]:
+    """The biggest aspect-shaped tile inside a stage region (given as fractions), centred."""
+    rx, ry, rw, rh = frac[0] * CANVAS_W, frac[1] * CANVAS_H, frac[2] * CANVAS_W, frac[3] * CANVAS_H
+    dx, dy, dw, dh = fit_contain(aspect if aspect > 0 else 16 / 9, 1, rw, rh)
+    return rx + dx, ry + dy, dw, dh
+
+
+def reading_order(tiles: list[Tile]) -> list[int]:
+    """Tile indices top band first, then left to right (bands are a third of the stage)."""
+    return sorted(range(len(tiles)), key=lambda i: (int((tiles[i].y + tiles[i].h / 2) // (CANVAS_H / 3)),
+                                                     tiles[i].x + tiles[i].w / 2))
+
+
+def tile_all(aspects: list[float]) -> list[tuple[float, float, float, float]]:
+    """Arrange windows (in this order) in rows that fill the stage as much as possible.
+
+    Every way of cutting the sequence into rows is tried (fine up to a dozen windows):
+    tiles in a row share a height, each row spans the width, and the whole block is
+    scaled down to fit the height if needed and centred. The cut covering the most
+    stage wins, so two windows of any shape end up side by side, sized to match."""
+    n = len(aspects)
+    if not n:
+        return []
+    aspects = [a if a > 0 else 16 / 9 for a in aspects]
+    best, best_area = None, -1.0
+    for mask in range(1 << min(n - 1, 11)):  # bit k set: new row after window k
+        rows, cur = [], [0]
+        for k in range(1, n):
+            if mask >> (k - 1) & 1:
+                rows.append(cur)
+                cur = []
+            cur.append(k)
+        rows.append(cur)
+        heights = [CANVAS_W / sum(aspects[k] for k in r) for r in rows]
+        s = min(1.0, CANVAS_H / sum(heights))
+        area = s * s * sum(h * h * sum(aspects[k] for k in r) for r, h in zip(rows, heights))
+        if area > best_area + 1e-6:
+            best, best_area = (rows, heights, s), area
+    rows, heights, s = best
+    out: list = [None] * n
+    y = (CANVAS_H - s * sum(heights)) / 2
+    for r, h in zip(rows, heights):
+        h *= s
+        x = (CANVAS_W - h * sum(aspects[k] for k in r)) / 2
+        for k in r:
+            out[k] = (x, y, h * aspects[k], h)
+            x += h * aspects[k]
+        y += h
+    return out
+
+
+# ---- black bars ----
+
+DARK = 24  # a channel at or below this counts as black
+_DARK = bytes(0 if v <= DARK else 1 for v in range(256))
+
+
+def content_box(px: bytes, stride: int, region: tuple[int, int, int, int],
+                bpp: int = 3) -> tuple[int, int, int, int] | None:
+    """Bounding box of the non-black pixels inside region (x, y, w, h) of a frame of
+    bpp-byte RGB pixels, stride bytes per row; None if it's all black."""
+    x0, y0, w, h = region
+    left, right, top, bottom = w, 0, -1, -1
+    for y in range(y0, y0 + h):
+        row = px[y * stride + x0 * bpp:y * stride + (x0 + w) * bpp].translate(_DARK)
+        lit = row.lstrip(b"\0")
+        if not lit:
+            continue
+        left = min(left, (len(row) - len(lit)) // bpp)
+        right = max(right, -(-len(row.rstrip(b"\0")) // bpp))
+        top = y if top < 0 else top
+        bottom = y + 1
+    if top < 0:
+        return None
+    return x0 + left, top, right - left, bottom - top
+
+
+def trim_bars(region: tuple[int, int, int, int], box: tuple[int, int, int, int] | None,
+              min_bar: int = 4, min_frac: float = 0.3) -> tuple[int, int, int, int]:
+    """Crop region to box when that only cuts off real black bars: each cut edge loses at
+    least min_bar px (else the edge stays), and what's left is at least min_frac of the
+    region each way, so a mostly dark frame (a dark slide, a fade) keeps its full size."""
+    x, y, w, h = region
+    if box is None:
+        return region
+    bx, by, bw, bh = box
+    if bw < w * min_frac or bh < h * min_frac:
+        return region
+    l = bx - x if bx - x >= min_bar else 0
+    t = by - y if by - y >= min_bar else 0
+    r = (x + w) - (bx + bw) if (x + w) - (bx + bw) >= min_bar else 0
+    b = (y + h) - (by + bh) if (y + h) - (by + bh) >= min_bar else 0
+    return x + l, y + t, w - l - r, h - t - b
 
 
 THUMB_W, THUMB_H = 64, 40
