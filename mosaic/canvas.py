@@ -2,7 +2,7 @@
 
 Used twice: read-only in the output window (what you share) and editable in
 the control window (drag to move, bottom-right corner to resize, drop a window
-from the pool onto it to add or swap).
+from the pool onto it to add it).
 """
 from __future__ import annotations
 
@@ -225,16 +225,12 @@ class Canvas(Gtk.Widget):
         src = str(value)
         lay = self.ctx.state.layout()
         cx, cy = self.to_canvas(x, y)
-        i = lay.hit(cx, cy)
-        if i >= 0:
-            lay.tiles[i].src = src  # swap the window in, keep the slot
-        else:
-            st = self.ctx.streams.get(src)
-            aspect = st.paintable.aspect() if st else 16 / 9
-            lay.tiles.append(model.Tile(src, *model.place_new(lay, aspect, cx, cy)))
-            i = len(lay.tiles) - 1
-            t = lay.tiles[i]
-            t.x, t.y = model.snap_move(lay, i, t.x, t.y, thr=model.SNAP * 4)
+        st = self.ctx.streams.get(src)
+        aspect = st.paintable.aspect() if st else 16 / 9
+        lay.tiles.append(model.Tile(src, *model.place_new(lay, aspect, cx, cy)))
+        i = len(lay.tiles) - 1
+        t = lay.tiles[i]
+        t.x, t.y = model.snap_move(lay, i, t.x, t.y, thr=model.SNAP * 4)
         self.ctx.select(i)
         self.ctx.changed()
         return True

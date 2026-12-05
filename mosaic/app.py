@@ -69,6 +69,7 @@ def log_portal_reply(streams, restoring: bool) -> None:
 CSS = """
 .poolcard { padding: 8px; border-radius: 10px; background: alpha(currentColor, 0.06); }
 .poolcard picture { border-radius: 6px; background: black; }
+.poolcard.onstage { box-shadow: inset 0 0 0 2px @accent_color; }
 .tilebar { padding: 4px 8px; }
 .hint { opacity: 0.6; }
 """
@@ -424,6 +425,7 @@ class ControlWindow(Adw.ApplicationWindow):
         ctx.on_layouts.append(self._fill_layouts)
         ctx.on_pool.append(self._fill_pool)
         ctx.on_select.append(self._sync_tilebar)
+        ctx.on_stage.append(self._mark_pool)
         self._fill_layouts()
         self._fill_pool()
         self._sync_tilebar()
@@ -562,7 +564,7 @@ class ControlWindow(Adw.ApplicationWindow):
         lbl = Gtk.Label(label="Windows", xalign=0, hexpand=True)
         lbl.add_css_class("heading")
         pool_head.append(lbl)
-        tip = Gtk.Label(label="drag onto the stage to place, onto a tile to swap")
+        tip = Gtk.Label(label="click to add on the right (or select it), drag to drop it anywhere")
         tip.add_css_class("hint")
         pool_head.append(tip)
         box.append(pool_head)
@@ -570,6 +572,18 @@ class ControlWindow(Adw.ApplicationWindow):
         self.pool = Gtk.Box(spacing=10, margin_start=12, margin_end=12, margin_top=8, margin_bottom=12)
         sc = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, height_request=170)
         sc.set_child(self.pool)
+        wheel = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.BOTH_AXES)
+        wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+
+        def scrolled(c, dx, dy):
+            # a mouse wheel only scrolls up/down: turn that into left/right for the strip
+            adj = sc.get_hadjustment()
+            step = 1 if c.get_unit() == Gdk.ScrollUnit.SURFACE else 80
+            adj.set_value(adj.get_value() + (dx + dy) * step)
+            return True
+
+        wheel.connect("scroll", scrolled)
+        sc.add_controller(wheel)
         box.append(sc)
         return box
 
@@ -634,7 +648,14 @@ class ControlWindow(Adw.ApplicationWindow):
             return True
         return False
 
+    def _mark_pool(self) -> None:
+        """Highlight the windows already on the current layout."""
+        on = {t.src for t in self.ctx.state.layout().tiles}
+        for src, card in self.cards.items():
+            (card.add_css_class if src in on else card.remove_css_class)("onstage")
+
     def _fill_pool(self) -> None:
+        self.cards = {}
         while (c := self.pool.get_first_child()) is not None:
             self.pool.remove(c)
         if not self.ctx.streams:
@@ -644,7 +665,9 @@ class ControlWindow(Adw.ApplicationWindow):
             self.pool.append(empty)
             return
         for src, st in self.ctx.streams.items():
-            self.pool.append(self._card(src, st))
+            self.cards[src] = self._card(src, st)
+            self.pool.append(self.cards[src])
+        self._mark_pool()
 
     def _card(self, src: str, st: Stream) -> Gtk.Widget:
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -664,6 +687,10 @@ class ControlWindow(Adw.ApplicationWindow):
         drag.connect("prepare", prepare)
         drag.connect("drag-begin", lambda s, _d: s.set_icon(Gtk.WidgetPaintable.new(pic), 0, 0))
         pic.add_controller(drag)
+        click = Gtk.GestureClick()
+        click.connect("released", lambda *_: self._pick_card(src))
+        pic.add_controller(click)
+        pic.set_cursor_from_name("pointer")
 
         row = Gtk.Box(spacing=2)
         name = Gtk.EditableLabel(text=self.ctx.state.name_of(src), hexpand=True, width_chars=10)
@@ -681,6 +708,14 @@ class ControlWindow(Adw.ApplicationWindow):
                                 lambda: self.ctx.forget(src)))
         card.append(row)
         return card
+
+    def _pick_card(self, src: str) -> None:
+        tiles = self.ctx.state.layout().tiles
+        on = [i for i, t in enumerate(tiles) if t.src == src]
+        if on:
+            self.ctx.select(on[-1])
+        else:
+            self._add_tile(src)
 
     def _add_tile(self, src: str) -> None:
         lay = self.ctx.state.layout()
