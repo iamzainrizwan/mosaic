@@ -25,10 +25,8 @@ def _rgba(s: str) -> Gdk.RGBA:
     return c
 
 
-BLACK, DESK = _rgba("#000000"), _rgba("#17181c")
-EDGE, ACCENT = _rgba("rgba(255,255,255,0.18)"), _rgba("#78aeff")
-EMPTY, LABEL_BG, LABEL_FG = _rgba("#2a2c33"), _rgba("rgba(0,0,0,0.6)"), _rgba("#e8e9ec")
-EDGE_TEXT = _rgba("rgba(255,255,255,0.45)")
+BLACK, ACCENT = _rgba("#000000"), _rgba("#78aeff")  # ACCENT: only if the theme has no accent_color
+LABEL_BG, LABEL_FG = _rgba("rgba(0,0,0,0.65)"), _rgba("#e8e9ec")
 HANDLE = 16  # widget px
 LOGO_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data",
                          "io.github.iamzainrizwan.mosaic.svg")
@@ -57,21 +55,49 @@ def _pt(x, y) -> Graphene.Point:
     return p
 
 
+def _theme(widget: Gtk.Widget, name: str, fallback: Gdk.RGBA) -> Gdk.RGBA:
+    """A named colour from the GTK theme (accent_color etc.), so the canvas matches it."""
+    try:
+        ok, c = widget.get_style_context().lookup_color(name)
+        return c if ok else fallback
+    except Exception:  # noqa: BLE001  (lookup_color is deprecated; keep working without it)
+        return fallback
+
+
+def _alpha(c: Gdk.RGBA, a: float) -> Gdk.RGBA:
+    out = c.copy()
+    out.alpha = c.alpha * a
+    return out
+
+
+def _round(x, y, w, h, r) -> Gsk.RoundedRect:
+    rr = Gsk.RoundedRect()
+    rr.init_from_rect(_rect(x, y, w, h), r)
+    return rr
+
+
 class Canvas(Gtk.Widget):
-    def __init__(self, ctx, editable: bool) -> None:
+    """editable: the editor. Otherwise the output window, or (layout_id given) a small
+    preview of one layout for the sidebar, drawn without the desk around it."""
+
+    def __init__(self, ctx, editable: bool, layout_id: str | None = None) -> None:
         super().__init__()
         self.ctx = ctx
         self.editable = editable
-        self.set_hexpand(True)
-        self.set_vexpand(True)
-        self.set_size_request(320, 180)
+        self.layout_id = layout_id
         self.set_overflow(Gtk.Overflow.HIDDEN)
+        if layout_id is None:
+            self.set_hexpand(True)
+            self.set_vexpand(True)
+            self.set_size_request(320, 180)
         self._frozen = None  # view kept still while a tile is dragged
         if editable:
             self._setup_editing()
 
     def lay(self) -> model.Layout:
         """The editor shows the layout being edited, the output the live one."""
+        if self.layout_id is not None:
+            return next((l for l in self.ctx.state.layouts if l.id == self.layout_id), self.ctx.state.layout())
         return self.ctx.state.edited() if self.editable else self.ctx.state.layout()
 
     # ---- geometry ----
@@ -89,7 +115,7 @@ class Canvas(Gtk.Widget):
         """Scale and widget position of canvas (0, 0)."""
         W, H = self.get_width(), self.get_height()
         vx, vy, vw, vh = self.view()
-        pad = 12 if self.editable else 0
+        pad = 16 if self.editable else 0
         s = max(1e-4, min((W - 2 * pad) / vw, (H - 2 * pad) / vh))
         return s, (W - vw * s) / 2 - vx * s, (H - vh * s) / 2 - vy * s
 
@@ -101,13 +127,20 @@ class Canvas(Gtk.Widget):
     def do_snapshot(self, snap: Gtk.Snapshot) -> None:
         W, H = self.get_width(), self.get_height()
         s, ox, oy = self.geom()
-        snap.append_color(DESK if self.editable else BLACK, _rect(0, 0, W, H))
         lay = self.lay()
         bx, by, bw, bh = lay.bounds()
-        stage = _rect(ox + bx * s, oy + by * s, bw * s, bh * s)
-        snap.append_color(BLACK, stage)
-        if not lay.tiles:
-            self._empty(snap, ox + bx * s, oy + by * s, bw * s, bh * s)
+        sx, sy, sw, sh = ox + bx * s, oy + by * s, bw * s, bh * s
+        if self.editable:
+            self._desk(snap, W, H)
+            snap.append_outset_shadow(_round(sx, sy, sw, sh, 0), _alpha(BLACK, 0.55), 0, 6, 0, 24)
+        elif self.layout_id is None:
+            snap.append_color(BLACK, _rect(0, 0, W, H))
+        snap.append_color(BLACK, _rect(sx, sy, sw, sh))
+        if self.editable:
+            fg = self.get_color()
+            snap.append_border(_round(sx - 1, sy - 1, sw + 2, sh + 2, 0), [1] * 4, [_alpha(fg, 0.12)] * 4)
+        if not lay.tiles and self.layout_id is None:
+            self._empty(snap, sx, sy, sw, sh)
         snap.push_clip(_rect(0, 0, W, H))
         for i, t in enumerate(lay.tiles):
             x, y, w, h = ox + t.x * s, oy + t.y * s, t.w * s, t.h * s
@@ -119,11 +152,19 @@ class Canvas(Gtk.Widget):
                 snap.translate(_pt(x + dx, y + dy))
                 p.snapshot(snap, dw, dh)
                 snap.restore()
-            elif self.editable:
-                snap.append_color(EMPTY, _rect(x, y, w, h))
+            elif self.editable or self.layout_id is not None:
+                snap.append_color(_alpha(self.get_color(), 0.08), _rect(x, y, w, h))
             if self.editable:
                 self._chrome(snap, i, t, x, y, w, h)
-        self._ink(snap, lay, ox + bx * s, oy + by * s, bw * s, bh * s)
+        if self.layout_id is None:
+            self._ink(snap, lay, sx, sy, sw, sh)
+        snap.pop()
+
+    def _desk(self, snap, W, H) -> None:
+        """The editor's background: a faint dot grid, so the stage reads as a sheet on it."""
+        step = 22  # one cell, repeated by the GPU (no per-dot work in python)
+        snap.push_repeat(_rect(0, 0, W, H), _rect(0, 0, step, step))
+        snap.append_color(_alpha(self.get_color(), 0.09), _rect(step / 2, step / 2, 1.5, 1.5))
         snap.pop()
 
     def _ink(self, snap, lay, x, y, w, h) -> None:
@@ -149,31 +190,43 @@ class Canvas(Gtk.Widget):
             tex.snapshot(snap, size, size)
             snap.restore()
         if self.editable:
-            lay = self.create_pango_layout("mosaic: drag a window here from the pool")
+            lay = self.create_pango_layout("drag a window here from below, or click its +")
             lw, lh = lay.get_pixel_size()
             snap.save()
             snap.translate(_pt(x + (w - lw) / 2, cy + size / 2 + 12))
-            snap.append_layout(lay, EDGE_TEXT)
+            snap.append_layout(lay, _alpha(self.get_color(), 0.5))
             snap.restore()
 
     def _chrome(self, snap, i, t, x, y, w, h) -> None:
         sel = i == self.ctx.selected
-        col, bw = (ACCENT, 2) if sel else (EDGE, 1)
-        rr = Gsk.RoundedRect()
-        rr.init_from_rect(_rect(x, y, w, h), 0)
-        snap.append_border(rr, [bw] * 4, [col] * 4)
-        name = self.ctx.state.name_of(t.src) + ("  (closed)" if t.src not in self.ctx.open else "")
-        lay = self.create_pango_layout(name)
-        lay.set_width(max(1, int(w - 28)) * Pango.SCALE)  # long titles stop at the tile's edge
+        accent = _theme(self, "accent_color", ACCENT)
+        fg = self.get_color()
+        if sel:
+            snap.append_border(_round(x - 1, y - 1, w + 2, h + 2, 2), [2] * 4, [accent] * 4)
+        else:
+            snap.append_border(_round(x, y, w, h, 0), [1] * 4, [_alpha(fg, 0.16)] * 4)
+        closed = t.src not in self.ctx.open
+        lay = self.create_pango_layout(self.ctx.state.name_of(t.src) + ("  · closed" if closed else ""))
+        lay.set_font_description(Pango.FontDescription.from_string("Sans 9"))
+        lay.set_width(max(1, int(w - 36)) * Pango.SCALE)  # long titles stop at the tile's edge
         lay.set_ellipsize(Pango.EllipsizeMode.END)
         lw, lh = lay.get_pixel_size()
-        snap.append_color(LABEL_BG, _rect(x + 4, y + 4, lw + 12, lh + 6))
-        snap.save()
-        snap.translate(_pt(x + 10, y + 7))
-        snap.append_layout(lay, LABEL_FG)
-        snap.restore()
-        if sel:
-            snap.append_color(ACCENT, _rect(x + w - HANDLE / 1.5, y + h - HANDLE / 1.5, HANDLE / 1.5, HANDLE / 1.5))
+        if w > 60 and h > lh + 16:
+            pill = _round(x + 8, y + 8, lw + 16, lh + 8, (lh + 8) / 2)
+            snap.push_rounded_clip(pill)
+            snap.append_color(accent if sel else LABEL_BG, pill.bounds)
+            snap.pop()
+            snap.save()
+            snap.translate(_pt(x + 16, y + 12))
+            snap.append_layout(lay, _theme(self, "accent_fg_color", LABEL_FG) if sel else LABEL_FG)
+            snap.restore()
+        if sel:  # resize handle: a dot on the corner
+            r = HANDLE / 2.4
+            dot = _round(x + w - r, y + h - r, 2 * r, 2 * r, r)
+            snap.push_rounded_clip(dot)
+            snap.append_color(accent, dot.bounds)
+            snap.pop()
+            snap.append_border(dot, [2] * 4, [_rgba("#ffffff")] * 4)
 
     # ---- editing ----
     def _setup_editing(self) -> None:

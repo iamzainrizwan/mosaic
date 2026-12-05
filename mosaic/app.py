@@ -16,7 +16,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Pango", "1.0")
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Graphene, Gtk, Pango  # noqa: E402
 
 from . import model  # noqa: E402
 from .canvas import Canvas, render_stage  # noqa: E402
@@ -48,13 +48,62 @@ RETRY_SECONDS = (2, 10, 60)  # waits after a capture fails; then it waits for th
 OWN_TITLES = ("mosaic", "mosaic output")
 
 CSS = """
-.poolcard { padding: 8px; border-radius: 10px; background: alpha(currentColor, 0.06); }
-.poolcard picture { border-radius: 6px; background: black; }
+/* built on the theme's named colours (accent_color, destructive_color, ...) and
+   alpha(currentColor), so mosaic looks put together with any GTK theme */
+.mosaic .brand { font-weight: 800; letter-spacing: 0.02em; }
+.livepill { padding: 3px 11px 3px 9px; border-radius: 999px;
+            background: alpha(@destructive_color, 0.14); color: @destructive_color; }
+.livepill .tag { font-weight: 800; font-size: 0.78em; letter-spacing: 0.08em; }
+.livepill .name { color: @window_fg_color; font-weight: 600; }
+.livepill .dot { min-width: 8px; min-height: 8px; border-radius: 99px; background: @destructive_color; }
+
+.side { background: @sidebar_bg_color; border-right: 1px solid alpha(currentColor, 0.08); }
+.sectiontitle { font-size: 0.78em; font-weight: 800; letter-spacing: 0.1em; opacity: 0.55; }
+.layoutlist { background: transparent; }
+.layoutlist > row { padding: 8px; margin: 2px 10px; border-radius: 14px; background: transparent; }
+.layoutlist > row:hover { background: alpha(currentColor, 0.04); }
+.layoutlist > row:selected { background: alpha(currentColor, 0.07);
+                             box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.85); }
+.layoutthumb { border-radius: 9px; background: black; }
+.layoutname { font-weight: 600; }
+.meta { opacity: 0.5; font-size: 0.85em; font-variant-numeric: tabular-nums; }
+.badge-live { background: @destructive_bg_color; color: @destructive_fg_color; font-size: 0.68em;
+              font-weight: 800; letter-spacing: 0.08em; padding: 2px 7px; border-radius: 6px; margin: 7px; }
+.golive { min-width: 30px; min-height: 30px; padding: 0; margin: 7px; border-radius: 99px;
+          background: alpha(black, 0.7); color: white; opacity: 0; transition: opacity 120ms; }
+.layoutlist > row:hover .golive { opacity: 1; }
+.golive:hover { background: @destructive_bg_color; color: @destructive_fg_color; }
+
+.editbar { padding: 8px 14px; border-bottom: 1px solid alpha(currentColor, 0.08); }
+.crumb { font-weight: 700; }
+.crumbsep, .crumbdim { opacity: 0.5; }
+.pillbtn { border-radius: 999px; padding: 2px 12px; min-height: 30px; background: alpha(currentColor, 0.06); }
+.pillbtn:hover { background: alpha(currentColor, 0.12); }
+.pillbtn:checked { background: alpha(@accent_color, 0.22); color: @accent_color; }
+.pillbtn:disabled { opacity: 0.35; }
+.pillbtn.danger:hover { background: alpha(@destructive_color, 0.18); color: @destructive_color; }
+
+.poolhead { padding: 10px 16px 0 16px; }
+.count { background: alpha(currentColor, 0.1); border-radius: 99px; padding: 1px 8px;
+         font-size: 0.8em; font-weight: 700; }
+.poolstrip { border-top: 1px solid alpha(currentColor, 0.08); background: alpha(black, 0.18); }
+.poolcard { border-radius: 12px; background: alpha(currentColor, 0.04);
+            box-shadow: inset 0 0 0 1px alpha(currentColor, 0.07); }
+.poolcard:hover { background: alpha(currentColor, 0.08); }
 .poolcard.onstage { box-shadow: inset 0 0 0 2px @accent_color; }
-.tilebar { padding: 4px 8px; }
-.hint { opacity: 0.6; }
-.livetag { font-size: smaller; font-weight: bold; color: @accent_color; padding: 0 6px;
-           border-radius: 6px; box-shadow: inset 0 0 0 1px @accent_color; }
+.poolcard .cardpic { border-radius: 11px 11px 0 0; }
+.cardname { padding: 7px 11px 9px 11px; font-size: 0.9em; }
+.cardactions { margin: 7px; opacity: 0; transition: opacity 120ms; }
+.poolcard:hover .cardactions { opacity: 1; }
+.cardactions button { min-width: 28px; min-height: 28px; padding: 0; border-radius: 99px;
+                      background: alpha(black, 0.72); color: white; }
+.cardactions button:hover { background: @accent_bg_color; color: @accent_fg_color; }
+.recdot { min-width: 8px; min-height: 8px; margin: 10px; border-radius: 99px;
+          background: @destructive_color; box-shadow: 0 0 0 2px alpha(black, 0.55); }
+.onbadge { margin: 7px; padding: 1px 7px; border-radius: 6px; font-size: 0.7em; font-weight: 800;
+           letter-spacing: 0.06em; background: @accent_bg_color; color: @accent_fg_color; }
+.hint { opacity: 0.55; }
+.ipadbtn.streaming { color: @destructive_color; }
 """
 
 
@@ -394,7 +443,7 @@ class Ctx:
 # ---------------------------------------------------------------- output window
 
 OUTPUT_SIZES = {"1080": (1920, 1080), "720": (1280, 720)}
-OUTPUT_LABELS = [("1080", "Output 1920×1080"), ("720", "Output 1280×720"), ("full", "Output fullscreen")]
+OUTPUT_LABELS = [("1080", "1080p"), ("720", "720p"), ("full", "full")]
 
 
 class OutputWindow(Gtk.Window):
@@ -471,6 +520,47 @@ class OutputWindow(Gtk.Window):
 
 # ---------------------------------------------------------------- control window
 
+class Preview(Gtk.Widget):
+    """A window's paintable at a fixed size, fitted inside (a Gtk.Picture sizes itself to the
+    window's shape, which makes pool cards uneven)."""
+
+    def __init__(self, paintable, w: int, h: int) -> None:
+        super().__init__()
+        self.paintable, self.w, self.h = paintable, w, h
+        self.set_overflow(Gtk.Overflow.HIDDEN)
+        self._sigs = []
+
+    def do_root(self) -> None:  # follow the paintable only while on screen, so old cards don't pile up
+        Gtk.Widget.do_root(self)
+        self._sigs = [self.paintable.connect(n, lambda *_: self.queue_draw())
+                      for n in ("invalidate-contents", "invalidate-size")]
+
+    def do_unroot(self) -> None:
+        for sig in self._sigs:
+            self.paintable.disconnect(sig)
+        self._sigs = []
+        Gtk.Widget.do_unroot(self)
+
+    def do_measure(self, orientation, _for_size):
+        n = self.w if orientation == Gtk.Orientation.HORIZONTAL else self.h
+        return n, n, -1, -1
+
+    def do_snapshot(self, snap) -> None:
+        W, H = self.get_width(), self.get_height()
+        r = Graphene.Rect()
+        r.init(0, 0, W, H)
+        snap.append_color(Gdk.RGBA(0, 0, 0, 1), r)
+        if self.paintable.tex is None:
+            return
+        dx, dy, dw, dh = model.fit_contain(*self.paintable.size(), W, H)
+        p = Graphene.Point()
+        p.init(dx, dy)
+        snap.save()
+        snap.translate(p)
+        self.paintable.snapshot(snap, dw, dh)
+        snap.restore()
+
+
 def _icon_button(icon: str, tip: str, cb) -> Gtk.Button:
     b = Gtk.Button(icon_name=icon, tooltip_text=tip)
     b.add_css_class("flat")
@@ -482,36 +572,66 @@ class ControlWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application, ctx: Ctx, output: OutputWindow) -> None:
         super().__init__(application=app, title="mosaic")
         self.ctx, self.output = ctx, output
-        self.set_default_size(1200, 800)
+        self.set_default_size(1280, 820)
+        self.add_css_class("mosaic")
 
         self.toasts = Adw.ToastOverlay()
         ctx.toast = lambda msg: self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(msg)))
 
         header = Adw.HeaderBar()
+        header.set_title_widget(Gtk.Box())  # the left side says what's live; no centred title
+        brand = Gtk.Box(spacing=8, margin_start=4, margin_end=10)
+        brand.append(Gtk.Image(icon_name=APP_ID, pixel_size=20))
+        name = Gtk.Label(label="mosaic")
+        name.add_css_class("brand")
+        brand.append(name)
+        header.pack_start(brand)
+        self.livepill = Gtk.Box(spacing=7, valign=Gtk.Align.CENTER,
+                                tooltip_text="The layout on the output window: what you're sharing")
+        self.livepill.add_css_class("livepill")
+        dot = Gtk.Box(valign=Gtk.Align.CENTER)
+        dot.add_css_class("dot")
+        self.livepill.append(dot)
+        tag = Gtk.Label(label="live")
+        tag.add_css_class("tag")
+        self.livepill.append(tag)
+        self.live_name = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=28)
+        self.live_name.add_css_class("name")
+        self.livepill.append(self.live_name)
+        header.pack_start(self.livepill)
         self.hidden_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.hidden_btn = Gtk.MenuButton(label="hidden", popover=Gtk.Popover(child=self.hidden_list),
                                          tooltip_text="Windows you took out of the pool: click one to bring it back")
+        self.hidden_btn.add_css_class("flat")
         header.pack_start(self.hidden_btn)
-        header.pack_end(_icon_button("video-display-symbolic", "Show the output window (share that one)",
-                                     output.present))
-        sizes = Gtk.DropDown.new_from_strings([label for _k, label in OUTPUT_LABELS])
-        sizes.set_tooltip_text("Size of the output window you share: smaller = lighter on Meet")
-        keys_ = [k for k, _l in OUTPUT_LABELS]
-        sizes.set_selected(keys_.index(ctx.state.output) if ctx.state.output in keys_ else 0)
 
-        def size_picked(dd, _p):
-            ctx.state.output = keys_[dd.get_selected()]
-            ctx.state.save()
-            output.apply_size(ctx.state.output)
-            output.present()
+        out_btn = Gtk.Button(child=Adw.ButtonContent(icon_name="video-display-symbolic", label="output"),
+                             tooltip_text="Show the output window (share that one)")
+        out_btn.add_css_class("suggested-action")
+        out_btn.connect("clicked", lambda *_: output.present())
+        header.pack_end(out_btn)
+        sizes = Gtk.Box(valign=Gtk.Align.CENTER,
+                        tooltip_text="Size of the output window you share: smaller = lighter on Meet")
+        sizes.add_css_class("linked")
+        first = None
+        for key, label in OUTPUT_LABELS:
+            b = Gtk.ToggleButton(label=label, group=first, active=ctx.state.output == key)
+            first = first or b
 
-        sizes.connect("notify::selected", size_picked)
+            def size_picked(btn, key=key):
+                if btn.get_active() and ctx.state.output != key:
+                    ctx.state.output = key
+                    ctx.state.save()
+                    output.apply_size(key)
+                    output.present()
+
+            b.connect("toggled", size_picked)
+            sizes.append(b)
         header.pack_end(sizes)
         header.pack_end(self._ink_button())
 
         body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         body.append(self._sidebar())
-        body.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
         body.append(self._main())
 
         view = Adw.ToolbarView()
@@ -529,10 +649,20 @@ class ControlWindow(Adw.ApplicationWindow):
         ctx.on_pool.append(self._fill_pool)
         ctx.on_select.append(self._sync_tilebar)
         ctx.on_stage.append(self._mark_pool)
+        ctx.on_stage.append(self._layout_counts)
+        ctx.on_stage.append(lambda: [t.queue_draw() for t in self.thumbs])
         ctx.on_names.append(self._names_changed)
         self._fill_layouts()
         self._fill_pool()
         self._sync_tilebar()
+        GLib.timeout_add(1000, self._tick)
+
+    def _tick(self) -> bool:
+        """Once a second: refresh the layout previews and which windows are capturing."""
+        for t in self.thumbs:
+            t.queue_draw()
+        self._mark_pool()
+        return GLib.SOURCE_CONTINUE
 
     # ---- ipad ink ----
     def _ink_button(self) -> Gtk.Widget:
@@ -572,8 +702,11 @@ class ControlWindow(Adw.ApplicationWindow):
         clear = Gtk.Button(label="clear ink")
         clear.connect("clicked", lambda *_: self._clear_ink())
         box.append(clear)
-        btn = Gtk.MenuButton(icon_name="input-tablet-symbolic", popover=Gtk.Popover(child=box),
-                             tooltip_text="iPad ink (inkpad)")
+        btn = Gtk.MenuButton(child=Adw.ButtonContent(icon_name="input-tablet-symbolic", label="ipad"),
+                             popover=Gtk.Popover(child=box), tooltip_text="iPad ink (inkpad)")
+        btn.add_css_class("flat")
+        btn.add_css_class("ipadbtn")
+        self.ipad_btn = btn
 
         def show_status(ok: bool) -> None:
             status.set_label("connected" if ok else ("not connected" if self.ctx.ink.url else "off"))
@@ -585,6 +718,7 @@ class ControlWindow(Adw.ApplicationWindow):
     def _set_streaming(self, on: bool) -> None:
         """Stream the live stage to inkpad (STREAM_FPS at most, only frames that changed).
         Stopping leaves the last frame there as a still snapshot."""
+        (self.ipad_btn.add_css_class if on else self.ipad_btn.remove_css_class)("streaming")
         if on and not getattr(self, "_streamer", None):
             self._streamer = Streamer()
         if on and not getattr(self, "_stream_src", 0):
@@ -628,52 +762,87 @@ class ControlWindow(Adw.ApplicationWindow):
 
     # ---- layouts sidebar ----
     def _sidebar(self) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, width_request=220)
-        title = Gtk.Label(label="Layouts", xalign=0, margin_start=14, margin_top=12, margin_bottom=6)
-        title.add_css_class("heading")
-        box.append(title)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, width_request=252,
+                      hexpand=False)  # set, so the labels' hexpand doesn't widen the sidebar
+        box.add_css_class("side")
+        head = Gtk.Box(margin_start=18, margin_end=10, margin_top=12, margin_bottom=6)
+        title = Gtk.Label(label="layouts", xalign=0, hexpand=True)
+        title.add_css_class("sectiontitle")
+        head.append(title)
+        add = _icon_button("list-add-symbolic", "New layout", self._new_layout)
+        add.add_css_class("circular")
+        head.append(add)
+        box.append(head)
         self.layout_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE,
                                        activate_on_single_click=False)
-        self.layout_list.add_css_class("navigation-sidebar")
+        self.layout_list.add_css_class("layoutlist")
         self.layout_list.connect("row-selected", self._layout_picked)
         self.layout_list.connect("row-activated", lambda _lb, row: self._go_live(row.lid))
         sc = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
         sc.set_child(self.layout_list)
         box.append(sc)
-        acts = Gtk.Box(spacing=2, margin_start=6, margin_end=6, margin_bottom=6, margin_top=6)
-        acts.append(_icon_button("list-add-symbolic", "New layout", self._new_layout))
-        acts.append(_icon_button("edit-copy-symbolic", "Duplicate layout", self._dup_layout))
-        acts.append(_icon_button("document-edit-symbolic", "Rename layout", self._rename_layout))
-        acts.append(_icon_button("user-trash-symbolic", "Delete layout", self._delete_layout))
+        acts = Gtk.Box(spacing=2, margin_start=10, margin_end=10, margin_bottom=8, margin_top=6,
+                       halign=Gtk.Align.CENTER)
+        acts.append(_icon_button("edit-copy-symbolic", "Duplicate this layout", self._dup_layout))
+        acts.append(_icon_button("document-edit-symbolic", "Rename this layout", self._rename_layout))
+        acts.append(_icon_button("user-trash-symbolic", "Delete this layout", self._delete_layout))
         box.append(acts)
+        self.thumbs: list[Canvas] = []
         return box
 
     def _fill_layouts(self) -> None:
         self._filling = True
         self.layout_list.remove_all()
+        self.thumbs, self.layout_meta = [], {}
         cur, live = self.ctx.state.edited(), self.ctx.state.layout()
         for l in self.ctx.state.layouts:
-            row = Gtk.ListBoxRow(tooltip_text="click to edit, double-click to show on the output")
+            row = Gtk.ListBoxRow(tooltip_text="click to edit, double-click to put it on the output")
             row.lid = l.id
-            line = Gtk.Box(spacing=6, margin_start=6, margin_top=6, margin_bottom=6)
-            line.append(Gtk.Label(label=l.name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+            ov = Gtk.Overlay()
+            thumb = Canvas(self.ctx, editable=False, layout_id=l.id)
+            thumb.set_size_request(216, 122)
+            thumb.add_css_class("layoutthumb")
+            self.thumbs.append(thumb)
+            ov.set_child(thumb)
             if l.id == live.id:
-                tag = Gtk.Label(label="live")
-                tag.add_css_class("livetag")
-                line.append(tag)
+                badge = Gtk.Label(label="live", halign=Gtk.Align.START, valign=Gtk.Align.START)
+                badge.add_css_class("badge-live")
+                ov.add_overlay(badge)
             else:
-                go = _icon_button("media-playback-start-symbolic", "Show on the output",
-                                  lambda lid=l.id: self._go_live(lid))
-                go.set_valign(Gtk.Align.CENTER)
-                line.append(go)
-            row.set_child(line)
+                go = Gtk.Button(icon_name="media-playback-start-symbolic", tooltip_text="Put this on the output",
+                                halign=Gtk.Align.END, valign=Gtk.Align.END)
+                go.add_css_class("golive")
+                go.connect("clicked", lambda _b, lid=l.id: self._go_live(lid))
+                ov.add_overlay(go)
+            card.append(ov)
+            line = Gtk.Box(spacing=6, margin_start=2, margin_end=2)
+            nm = Gtk.Label(label=l.name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+            nm.add_css_class("layoutname")
+            line.append(nm)
+            meta = Gtk.Label()
+            meta.add_css_class("meta")
+            self.layout_meta[l.id] = meta
+            line.append(meta)
+            card.append(line)
+            row.set_child(card)
             self.layout_list.append(row)
             if l.id == cur.id:
                 self.layout_list.select_row(row)
         self._filling = False
+        self._layout_counts()
+        self.live_name.set_label(live.name)
+        self.crumb.set_label(cur.name)
         self.banner.set_title(f"editing “{GLib.markup_escape_text(cur.name)}”: "
                               f"the output still shows “{GLib.markup_escape_text(live.name)}”")
         self.banner.set_revealed(cur.id != live.id)
+
+    def _layout_counts(self) -> None:
+        for l in self.ctx.state.layouts:
+            meta = self.layout_meta.get(l.id)
+            if meta is not None:
+                n = len(l.tiles)
+                meta.set_label(f"{n} window{'s' if n != 1 else ''}")
 
     def _layout_picked(self, _lb, row) -> None:
         """Open a layout in the editor; the output keeps showing the live one."""
@@ -735,20 +904,31 @@ class ControlWindow(Adw.ApplicationWindow):
     def _main(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
 
-        self.banner = Adw.Banner(button_label="show on output")
+        self.banner = Adw.Banner(button_label="put it live")
         self.banner.connect("button-clicked", lambda *_: self._go_live(self.ctx.state.edited().id))
         box.append(self.banner)
 
-        bar = Gtk.Box(spacing=4)
-        bar.add_css_class("tilebar")
-        self.tile_label = Gtk.Label(xalign=0, hexpand=True)
-        self.tile_label.add_css_class("hint")
+        bar = Gtk.Box(spacing=6)
+        bar.add_css_class("editbar")
+        self.crumb = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=24)
+        self.crumb.add_css_class("crumb")
+        bar.append(self.crumb)
+        sep = Gtk.Label(label="/")
+        sep.add_css_class("crumbsep")
+        bar.append(sep)
+        self.tile_label = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         bar.append(self.tile_label)
-        self.trim_btn = Gtk.ToggleButton(icon_name="zoom-fit-best-symbolic",
-                                         tooltip_text="Trim black bars off this window's edges")
-        self.trim_btn.add_css_class("flat")
-        self.trim_btn.connect("toggled", self._trim_toggled)
 
+        def pill(widget, icon, label, tip):
+            widget.set_child(Adw.ButtonContent(icon_name=icon, label=label))
+            widget.set_tooltip_text(tip)
+            widget.add_css_class("flat")
+            widget.add_css_class("pillbtn")
+            return widget
+
+        self.trim_btn = pill(Gtk.ToggleButton(), "zoom-fit-best-symbolic", "trim bars",
+                             "Trim black bars off this window's edges")
+        self.trim_btn.connect("toggled", self._trim_toggled)
         places = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         pop = Gtk.Popover(child=places)
         for label, side in model.SIDES:
@@ -757,22 +937,21 @@ class ControlWindow(Adw.ApplicationWindow):
             b.get_child().set_xalign(0)
             b.connect("clicked", lambda _b, sd=side: (pop.popdown(), self._place(sd)))
             places.append(b)
-        place = Gtk.MenuButton(icon_name="view-dual-symbolic", popover=pop,
-                               tooltip_text="Put this window against a side of the others, matching their height or width")
-        place.add_css_class("flat")
-
-        self.tile_btns = [
-            self.trim_btn,
-            place,
-            _icon_button("go-top-symbolic", "Bring to front", self._front),
-            _icon_button("window-close-symbolic", "Remove from this layout (Delete)", self._remove),
-        ]
+        place = pill(Gtk.MenuButton(popover=pop), "view-dual-symbolic", "place",
+                     "Put this window against a side of the others, matching their height or width")
+        front = pill(Gtk.Button(), "go-top-symbolic", "to front", "Bring to front")
+        front.connect("clicked", lambda *_: self._front())
+        remove = pill(Gtk.Button(), "user-trash-symbolic", "remove", "Remove from this layout (Delete)")
+        remove.add_css_class("danger")
+        remove.connect("clicked", lambda *_: self._remove())
+        self.tile_btns = [self.trim_btn, place, front, remove]
         for b in self.tile_btns:
             bar.append(b)
-        bar.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL, margin_start=4, margin_end=4))
-        self.tile_all_btn = _icon_button("view-grid-symbolic",
-                                         "Tile every window on the stage, as big as they fit (T)",
-                                         self._tile_all)
+        bar.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL, margin_start=6, margin_end=6,
+                                 margin_top=4, margin_bottom=4))
+        self.tile_all_btn = pill(Gtk.Button(), "view-grid-symbolic", "tile all",
+                                 "Tile every window on the stage, as big as they fit (T)")
+        self.tile_all_btn.connect("clicked", lambda *_: self._tile_all())
         bar.append(self.tile_all_btn)
         box.append(bar)
 
@@ -780,17 +959,25 @@ class ControlWindow(Adw.ApplicationWindow):
         self.ctx.canvases.append(self.preview)
         box.append(self.preview)
 
-        pool_head = Gtk.Box(margin_start=14, margin_end=14, margin_top=8)
-        lbl = Gtk.Label(label="Windows", xalign=0, hexpand=True)
-        lbl.add_css_class("heading")
+        strip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        strip.add_css_class("poolstrip")
+        pool_head = Gtk.Box(spacing=8)
+        pool_head.add_css_class("poolhead")
+        lbl = Gtk.Label(label="windows", xalign=0)
+        lbl.add_css_class("sectiontitle")
         pool_head.append(lbl)
-        tip = Gtk.Label(label="click to add on the right (or select it), drag to drop it anywhere")
+        self.pool_count = Gtk.Label(valign=Gtk.Align.CENTER)
+        self.pool_count.add_css_class("count")
+        pool_head.append(self.pool_count)
+        tip = Gtk.Label(label="click to add · drag onto the stage · double-click a name to rename",
+                        xalign=1, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         tip.add_css_class("hint")
         pool_head.append(tip)
-        box.append(pool_head)
+        strip.append(pool_head)
 
-        self.pool = Gtk.Box(spacing=10, margin_start=12, margin_end=12, margin_top=8, margin_bottom=12)
-        sc = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, height_request=170)
+        self.pool = Gtk.Box(spacing=12, margin_start=16, margin_end=16, margin_top=10, margin_bottom=14,
+                            valign=Gtk.Align.START)
+        sc = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, height_request=196)
         sc.set_child(self.pool)
         wheel = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.BOTH_AXES)
         wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
@@ -804,7 +991,8 @@ class ControlWindow(Adw.ApplicationWindow):
 
         wheel.connect("scroll", scrolled)
         sc.add_controller(wheel)
-        box.append(sc)
+        strip.append(sc)
+        box.append(strip)
         return box
 
     def _sync_tilebar(self) -> None:
@@ -813,6 +1001,7 @@ class ControlWindow(Adw.ApplicationWindow):
         ok = 0 <= i < len(lay.tiles)
         self.tile_label.set_label(self.ctx.state.name_of(lay.tiles[i].src) if ok
                                   else "click a tile to select it")
+        (self.tile_label.remove_css_class if ok else self.tile_label.add_css_class)("crumbdim")
         for b in self.tile_btns:
             b.set_sensitive(ok)
         self.tile_all_btn.set_sensitive(bool(lay.tiles))
@@ -869,10 +1058,11 @@ class ControlWindow(Adw.ApplicationWindow):
         return False
 
     def _mark_pool(self) -> None:
-        """Highlight the windows already on the current layout."""
+        """Ring the windows already on the edited layout; a red dot on the ones capturing."""
         on = {t.src for t in self.ctx.state.edited().tiles}
         for src, card in self.cards.items():
             (card.add_css_class if src in on else card.remove_css_class)("onstage")
+            self.recdots[src].set_visible(src in self.ctx.streams)
 
     def _names_changed(self) -> None:
         for src, label in self.card_labels.items():
@@ -899,10 +1089,11 @@ class ControlWindow(Adw.ApplicationWindow):
 
     def _fill_pool(self) -> None:
         self._fill_hidden()
-        self.cards, self.card_labels = {}, {}
+        self.cards, self.card_labels, self.recdots = {}, {}, {}
         while (c := self.pool.get_first_child()) is not None:
             self.pool.remove(c)
         srcs = [src for src in self.ctx.open if not self.ctx.state.window(src).hidden]
+        self.pool_count.set_label(str(len(srcs)))
         if not srcs:
             empty = Gtk.Label(label="waiting for windows: anything you open shows up here",
                               hexpand=True, wrap=True)
@@ -915,11 +1106,27 @@ class ControlWindow(Adw.ApplicationWindow):
         self._mark_pool()
 
     def _card(self, src: str) -> Gtk.Widget:
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=192, hexpand=False)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, width_request=212, hexpand=False)
         card.add_css_class("poolcard")
-        pic = Gtk.Picture(paintable=self.ctx.paintable(src), content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True,
-                          width_request=176, height_request=99)
-        card.append(pic)
+        ov = Gtk.Overlay()
+        pic = Preview(self.ctx.paintable(src), 212, 119)
+        pic.add_css_class("cardpic")
+        ov.set_child(pic)
+        rec = Gtk.Box(halign=Gtk.Align.START, valign=Gtk.Align.START, visible=src in self.ctx.streams,
+                      tooltip_text="capturing: it's on a layout")
+        rec.add_css_class("recdot")
+        ov.add_overlay(rec)
+        self.recdots[src] = rec
+        acts = Gtk.Box(spacing=4, halign=Gtk.Align.END, valign=Gtk.Align.START)
+        acts.add_css_class("cardactions")
+        add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add to this layout, on the right")
+        add.connect("clicked", lambda *_: self._add_tile(src))
+        hide = Gtk.Button(icon_name="view-conceal-symbolic", tooltip_text="Hide this window from the pool")
+        hide.connect("clicked", lambda *_: self.ctx.hide(src))
+        acts.append(add)
+        acts.append(hide)
+        ov.add_overlay(acts)
+        card.append(ov)
 
         drag = Gtk.DragSource(actions=Gdk.DragAction.COPY)
 
@@ -937,19 +1144,15 @@ class ControlWindow(Adw.ApplicationWindow):
         pic.add_controller(click)
         pic.set_cursor_from_name("pointer")
 
-        row = Gtk.Box(spacing=2)
         name = Gtk.Label(label=self.ctx.state.name_of(src), xalign=0, hexpand=True,
                          ellipsize=Pango.EllipsizeMode.END, width_chars=1, max_width_chars=1,
                          tooltip_text=self.ctx.state.name_of(src) + "\n(double-click to rename)")
+        name.add_css_class("cardname")
         dbl = Gtk.GestureClick()
         dbl.connect("pressed", lambda _g, n, *_: n == 2 and self._rename_card(name, src))
         name.add_controller(dbl)
         self.card_labels[src] = name
-        row.append(name)
-        row.append(_icon_button("list-add-symbolic", "Add to this layout, on the right", lambda: self._add_tile(src)))
-        row.append(_icon_button("window-close-symbolic", "Hide this window from the pool",
-                                lambda: self.ctx.hide(src)))
-        card.append(row)
+        card.append(name)
         return card
 
     def _rename_card(self, label: Gtk.Label, src: str) -> None:

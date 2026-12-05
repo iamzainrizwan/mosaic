@@ -38,8 +38,8 @@ once. Without it mosaic can't see any windows.
 2. drag windows from the pool onto the stage. drag to move, pull the bottom-right
    corner to resize. tiles snap to edges, thirds, the centre and each other
 3. make more layouts (new / duplicate). clicking one opens it in the editor while the
-   output keeps showing the live one (marked **live**); press ▶ next to it,
-   double-click it or hit **show on output** to put it live
+   output keeps showing the live one (marked **live**); press ▶ on its preview,
+   double-click it or hit **put it live** to put it live
 4. pick an output size in the header (1920×1080 or 1280×720, in real screen pixels),
    drag the output window to another workspace and share it. it has no title bar, so
    the share is only the stage: drag anywhere on it to move it, double-click or F11 for
