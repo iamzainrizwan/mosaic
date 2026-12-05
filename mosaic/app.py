@@ -20,7 +20,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from . import model  # noqa: E402
 from .canvas import Canvas  # noqa: E402
-from .live import Stream  # noqa: E402
+from .live import LivePaintable, Stream  # noqa: E402
 from .mutter import WindowCast  # noqa: E402
 
 APP_ID = "io.github.iamzainrizwan.mosaic"
@@ -41,6 +41,9 @@ def open_windows() -> list[dict] | None:
 
 POLL_SECONDS = 2
 SETTLE_SECONDS = 3  # a new window must stay open this long before it's captured
+LINGER_SECONDS = 10  # a capture no tile uses any more stops after this long
+THUMB_SECONDS = 5   # pool thumbnails refresh this often while the editor is open
+RETRY_SECONDS = (2, 10, 60)  # waits after a capture fails; then it waits for the window to change
 OWN_TITLES = ("mosaic", "mosaic output")
 
 CSS = """
@@ -49,6 +52,8 @@ CSS = """
 .poolcard.onstage { box-shadow: inset 0 0 0 2px @accent_color; }
 .tilebar { padding: 4px 8px; }
 .hint { opacity: 0.6; }
+.livetag { font-size: smaller; font-weight: bold; color: @accent_color; padding: 0 6px;
+           border-radius: 6px; box-shadow: inset 0 0 0 1px @accent_color; }
 """
 
 
@@ -59,6 +64,13 @@ class Ctx:
         self.state = model.State.load()
         self.streams: dict[str, Stream] = {}
         self.casts: dict[str, WindowCast] = {}
+        self.paintables: dict[str, LivePaintable] = {}  # per window: live frames or a thumbnail
+        self.open: dict[str, dict] = {}   # settled open windows from the extension, by src
+        self._fails: dict[str, tuple[int, float, tuple]] = {}  # src -> (count, retry at, window sig)
+        self._unwanted: dict[str, float] = {}  # captured src no tile uses -> since when
+        self._thumbs_busy = False
+        self._thumbs_missing = False
+        self.thumbs_wanted = lambda: True  # the control window: only while it's on screen
         self.selected = -1
         self.canvases: list[Canvas] = []
         self.on_select = []   # callbacks()
@@ -70,19 +82,66 @@ class Ctx:
         self._seen: dict[int, float] = {}  # window id -> when it first showed up with a real size
         self._first_poll = True
         self.toast = lambda msg: print(msg, file=sys.stderr)
-        GLib.timeout_add_seconds(5, self._refresh_thumbs)
+        GLib.timeout_add_seconds(THUMB_SECONDS, self._refresh_thumbs)
+
+    def paintable(self, src: str) -> LivePaintable:
+        p = self.paintables.get(src)
+        if p is None:
+            p = self.paintables[src] = LivePaintable()
+        return p
+
+    def showing(self) -> set[str]:
+        """Windows on the live or the edited layout: these capture at full rate."""
+        return {t.src for l in (self.state.layout(), self.state.edited()) for t in l.tiles}
 
     def update_activity(self) -> None:
-        """Only windows on the current layout capture at full rate; the rest pause."""
-        on_stage = {t.src for t in self.state.layout().tiles}
+        """Windows on the live or edited layout capture at full rate; the rest pause."""
+        on = self.showing()
         for src, st in self.streams.items():
-            st.set_active(src in on_stage)
+            st.set_active(src in on)
+        self._reconcile()
 
     def _refresh_thumbs(self) -> bool:
-        for st in self.streams.values():
-            if not st.active:
-                st.snapshot()
+        """Ask the shell extension for thumbnails of the pool's windows that aren't
+        capturing right now (no screencast session for them at all)."""
+        if self._thumbs_busy or self._thumbs_missing or not self.thumbs_wanted():
+            return GLib.SOURCE_CONTINUE
+        ids = [w["id"] for src, w in self.open.items()
+               if not w.get("minimized") and not (src in self.streams and self.streams[src].active)]
+        if not ids:
+            return GLib.SOURCE_CONTINUE
+        self._thumbs_busy = True
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call("org.gnome.Shell", "/io/github/iamzainrizwan/Mosaic", "io.github.iamzainrizwan.Mosaic",
+                 "GetThumbs", GLib.Variant("(at)", (ids,)), GLib.VariantType("(s)"),
+                 Gio.DBusCallFlags.NONE, 5000, None, self._got_thumbs)
         return GLib.SOURCE_CONTINUE
+
+    def _got_thumbs(self, bus, res) -> None:
+        self._thumbs_busy = False
+        try:
+            paths = json.loads(bus.call_finish(res).unpack()[0])
+        except GLib.Error as e:
+            if "UnknownMethod" in e.message or "No such method" in e.message:
+                self._thumbs_missing = True  # the old extension is still loaded
+                self.toast("log out and back in to load the updated shell extension (pool thumbnails)")
+            return
+        except ValueError:
+            return
+        for wid, path in paths.items():
+            src = model.src_of(int(wid))
+            st = self.streams.get(src)
+            if not path or (st and st.active) or src not in self.open:
+                continue
+            try:
+                tex = Gdk.Texture.new_from_filename(path)
+            except GLib.Error:
+                continue
+            p = self.paintable(src)
+            if p.fed is not None:  # a paused stream's frame: let go of its buffer first
+                p.fed._keep_last_frame()
+            p.set_texture(tex)
+        self.redraw()
 
     def redraw(self) -> None:
         for c in self.canvases:
@@ -136,24 +195,26 @@ class Ctx:
                 and w.get("normal", True)]  # no dialogs, pickers or popups
         wins = self._settled(wins)
         before = {w.src for w in self.state.windows}
+        old_open = set(self.open)
+        self.open = {model.src_of(w["id"]): w for w in wins}
         if self.state.sync(wins):
             if {w.src for w in self.state.windows} != before:
                 self.state.save()
-                self.pool_changed()
             else:
                 self.redraw()
                 for cb in self.on_names:
                     cb()
-        live = {model.src_of(w["id"]): w for w in wins}
-        for src in list(self.casts):
-            if src not in live:
-                self._drop(src)
-        for src, w in live.items():
-            if src not in self.casts and not self.state.window(src).hidden:
-                self._capture(src, w)
+        for src in list(self.paintables):
+            if src not in self.open:
+                del self.paintables[src]  # closed (a reopened window comes back under a new src)
+        for src, w in self.open.items():
             st, size = self.streams.get(src), w.get("frame")
             if st and size and all(size):
                 st.size = tuple(size)  # for spotting GNOME's padding (it's 0x0 while a window maps)
+        self._reconcile()
+        if set(self.open) != old_open:
+            self.pool_changed()
+            self._refresh_thumbs()
         return GLib.SOURCE_CONTINUE
 
     def _settled(self, wins: list[dict]) -> list[dict]:
@@ -178,35 +239,86 @@ class Ctx:
         self._seen, self._first_poll = seen, False
         return out
 
+    def _reconcile(self) -> None:
+        """Capture exactly the open windows some layout uses. Pool-only windows get no
+        screencast session, just the extension's thumbnails; a capture no tile uses stops
+        after LINGER_SECONDS, so a quick remove-and-re-add doesn't restart it."""
+        now, used = time.monotonic(), self.state.on_tiles()
+        for src in list(self.casts):
+            if src not in self.open:
+                self._drop(src)
+            elif src in used:
+                self._unwanted.pop(src, None)
+            elif now - self._unwanted.setdefault(src, now) >= LINGER_SECONDS:
+                self._unwanted.pop(src, None)
+                self._drop(src)
+        for src, w in self.open.items():
+            if (src in used and src not in self.casts and not w.get("minimized")
+                    and not self.state.window(src).hidden and self._may_retry(src, w)):
+                self._capture(src, w)
+
+    @staticmethod
+    def _sig(w: dict) -> tuple:
+        return tuple(w.get("frame") or ()), w.get("title") or ""
+
+    def _may_retry(self, src: str, w: dict) -> bool:
+        """After a failed capture wait 2s, 10s, then 60s; after that only try again once the
+        window changes (size or title), so a window GNOME can't record isn't asked over and over."""
+        f = self._fails.get(src)
+        if f is None:
+            return True
+        count, at, sig = f
+        if count > len(RETRY_SECONDS):
+            if self._sig(w) == sig:
+                return False
+            del self._fails[src]
+            return True
+        return time.monotonic() >= at
+
+    def _failed(self, src: str) -> None:
+        count = self._fails.get(src, (0, 0.0, ()))[0] + 1
+        wait = RETRY_SECONDS[min(count, len(RETRY_SECONDS)) - 1]
+        w = self.open.get(src, {})
+        self._fails[src] = (count, time.monotonic() + wait, self._sig(w))
+        if count > len(RETRY_SECONDS):
+            print(f"{src}: capture keeps failing, waiting for the window to change", file=sys.stderr)
+            self.toast(f"can't capture “{self.state.name_of(src)}”: mosaic tries again when the window changes")
+
     def _capture(self, src: str, w: dict) -> None:
         def on_node(node: int) -> None:
             if src in self.streams or src not in self.casts:
                 return
             size = w.get("frame")
-            st = Stream(src, node, size if size and all(size) else None)
+            st = Stream(src, node, size if size and all(size) else None,
+                        paintable=self.paintable(src), active=src in self.showing())
             rec = self.state.window(src)
             st.set_trim(bool(rec and rec.trim))
             st.connect("frame", self._on_frame)
             st.connect("ended", self._on_ended)
             self.streams[src] = st
-            self.pool_changed()
+            self.redraw()
 
         def on_end(msg: str) -> None:
             if src in self.casts:
                 print(f"{src}: capture ended ({msg})", file=sys.stderr)
                 self._drop(src)
+                if src in self.open:  # still open, so it wasn't just the window closing
+                    self._failed(src)
 
         self.casts[src] = cast = WindowCast(w["id"], on_node, on_end)
         cast.start()
 
     def _drop(self, src: str) -> None:
-        cast = self.casts.pop(src, None)
-        if cast:
-            cast.close()
+        # our pipeline first, then GNOME's session: never the other way round, or mutter
+        # tears the stream down while we still hold its buffers
         st = self.streams.pop(src, None)
         if st:
             st.stop()
-            self.pool_changed()
+        cast = self.casts.pop(src, None)
+        if cast:
+            cast.close()
+        if st:
+            self.redraw()
 
     def hide(self, src: str) -> None:
         """Take a window out of the pool (until it closes, or it's brought back)."""
@@ -245,11 +357,12 @@ class Ctx:
         self.state.save()
 
     def aspect_of(self, t: model.Tile) -> float:
-        st = self.streams.get(t.src)
-        return st.paintable.aspect() if st and st.paintable.tex is not None else t.w / t.h
+        p = self.paintables.get(t.src)
+        return p.aspect() if p and p.tex is not None else t.w / t.h
 
     def _on_frame(self, st: Stream) -> None:
-        tiles = [t for t in self.state.layout().tiles if t.src == st.src_id]
+        lays = {id(l): l for l in (self.state.layout(), self.state.edited())}.values()
+        tiles = [t for l in lays for t in l.tiles if t.src == st.src_id]
         if not tiles:
             return
         a = st.paintable.aspect()
@@ -267,6 +380,10 @@ class Ctx:
     def _on_ended(self, st: Stream) -> None:
         print(f"{st.src_id}: stream ended", file=sys.stderr)
         self._drop(st.src_id)  # the next poll starts it again if the window is still open
+        if st.src_id in self.open:
+            if time.monotonic() - st.started > 60:
+                self._fails.pop(st.src_id, None)  # it worked for a while: start the waits over
+            self._failed(st.src_id)
 
 
 # ---------------------------------------------------------------- output window
@@ -401,6 +518,7 @@ class ControlWindow(Adw.ApplicationWindow):
         keys.connect("key-pressed", self._key)
         self.add_controller(keys)
 
+        ctx.thumbs_wanted = lambda: self.get_mapped() and not self.is_suspended()
         ctx.on_layouts.append(self._fill_layouts)
         ctx.on_pool.append(self._fill_pool)
         ctx.on_select.append(self._sync_tilebar)
@@ -416,9 +534,11 @@ class ControlWindow(Adw.ApplicationWindow):
         title = Gtk.Label(label="Layouts", xalign=0, margin_start=14, margin_top=12, margin_bottom=6)
         title.add_css_class("heading")
         box.append(title)
-        self.layout_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.layout_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE,
+                                       activate_on_single_click=False)
         self.layout_list.add_css_class("navigation-sidebar")
         self.layout_list.connect("row-selected", self._layout_picked)
+        self.layout_list.connect("row-activated", lambda _lb, row: self._go_live(row.lid))
         sc = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
         sc.set_child(self.layout_list)
         box.append(sc)
@@ -433,21 +553,39 @@ class ControlWindow(Adw.ApplicationWindow):
     def _fill_layouts(self) -> None:
         self._filling = True
         self.layout_list.remove_all()
-        cur = self.ctx.state.layout()
+        cur, live = self.ctx.state.edited(), self.ctx.state.layout()
         for l in self.ctx.state.layouts:
-            row = Gtk.ListBoxRow()
+            row = Gtk.ListBoxRow(tooltip_text="click to edit, double-click to show on the output")
             row.lid = l.id
-            row.set_child(Gtk.Label(label=l.name, xalign=0, ellipsize=Pango.EllipsizeMode.END, margin_start=6, margin_top=6,
-                                    margin_bottom=6))
+            line = Gtk.Box(spacing=6, margin_start=6, margin_top=6, margin_bottom=6)
+            line.append(Gtk.Label(label=l.name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+            if l.id == live.id:
+                tag = Gtk.Label(label="live")
+                tag.add_css_class("livetag")
+                line.append(tag)
+            else:
+                go = _icon_button("media-playback-start-symbolic", "Show on the output",
+                                  lambda lid=l.id: self._go_live(lid))
+                go.set_valign(Gtk.Align.CENTER)
+                line.append(go)
+            row.set_child(line)
             self.layout_list.append(row)
             if l.id == cur.id:
                 self.layout_list.select_row(row)
         self._filling = False
+        self.banner.set_title(f"editing “{GLib.markup_escape_text(cur.name)}”: "
+                              f"the output still shows “{GLib.markup_escape_text(live.name)}”")
+        self.banner.set_revealed(cur.id != live.id)
 
     def _layout_picked(self, _lb, row) -> None:
-        if self._filling or row is None or row.lid == self.ctx.state.current:
+        """Open a layout in the editor; the output keeps showing the live one."""
+        if self._filling or row is None or row.lid == self.ctx.state.editing:
             return
-        self.ctx.state.current = row.lid
+        self.ctx.state.editing = row.lid
+        self.ctx.layouts_changed()
+
+    def _go_live(self, lid: str) -> None:
+        self.ctx.state.current = self.ctx.state.editing = lid
         self.ctx.layouts_changed()
 
     def _new_layout(self) -> None:
@@ -455,11 +593,11 @@ class ControlWindow(Adw.ApplicationWindow):
         self.ctx.layouts_changed()
 
     def _dup_layout(self) -> None:
-        self.ctx.state.add_layout(copy_from=self.ctx.state.layout())
+        self.ctx.state.add_layout(copy_from=self.ctx.state.edited())
         self.ctx.layouts_changed()
 
     def _rename_layout(self) -> None:
-        lay = self.ctx.state.layout()
+        lay = self.ctx.state.edited()
         entry = Gtk.Entry(text=lay.name, activates_default=True)
         dlg = Adw.MessageDialog(transient_for=self, heading="Rename layout")
         dlg.set_extra_child(entry)
@@ -481,7 +619,7 @@ class ControlWindow(Adw.ApplicationWindow):
         if len(self.ctx.state.layouts) < 2:
             self.ctx.toast("that's the only layout")
             return
-        lay = self.ctx.state.layout()
+        lay = self.ctx.state.edited()
         dlg = Adw.MessageDialog(transient_for=self, heading=f"Delete “{lay.name}”?")
         dlg.add_response("cancel", "Cancel")
         dlg.add_response("delete", "Delete")
@@ -498,6 +636,10 @@ class ControlWindow(Adw.ApplicationWindow):
     # ---- main area: tile bar, preview, pool ----
     def _main(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+
+        self.banner = Adw.Banner(button_label="show on output")
+        self.banner.connect("button-clicked", lambda *_: self._go_live(self.ctx.state.edited().id))
+        box.append(self.banner)
 
         bar = Gtk.Box(spacing=4)
         bar.add_css_class("tilebar")
@@ -568,7 +710,7 @@ class ControlWindow(Adw.ApplicationWindow):
         return box
 
     def _sync_tilebar(self) -> None:
-        lay = self.ctx.state.layout()
+        lay = self.ctx.state.edited()
         i = self.ctx.selected
         ok = 0 <= i < len(lay.tiles)
         self.tile_label.set_label(self.ctx.state.name_of(lay.tiles[i].src) if ok
@@ -586,7 +728,7 @@ class ControlWindow(Adw.ApplicationWindow):
             self.ctx.set_trim(lay.tiles[i].src, btn.get_active())
 
     def _sel_tile(self):
-        lay = self.ctx.state.layout()
+        lay = self.ctx.state.edited()
         i = self.ctx.selected
         return (lay, i) if 0 <= i < len(lay.tiles) else (lay, -1)
 
@@ -605,7 +747,7 @@ class ControlWindow(Adw.ApplicationWindow):
             self.ctx.changed()
 
     def _tile_all(self) -> None:
-        lay = self.ctx.state.layout()
+        lay = self.ctx.state.edited()
         tiles = [lay.tiles[k] for k in model.reading_order(lay.tiles)]
         rects = model.tile_all([self.ctx.aspect_of(t) for t in tiles])
         for t, r in zip(tiles, rects):
@@ -630,7 +772,7 @@ class ControlWindow(Adw.ApplicationWindow):
 
     def _mark_pool(self) -> None:
         """Highlight the windows already on the current layout."""
-        on = {t.src for t in self.ctx.state.layout().tiles}
+        on = {t.src for t in self.ctx.state.edited().tiles}
         for src, card in self.cards.items():
             (card.add_css_class if src in on else card.remove_css_class)("onstage")
 
@@ -662,21 +804,22 @@ class ControlWindow(Adw.ApplicationWindow):
         self.cards, self.card_labels = {}, {}
         while (c := self.pool.get_first_child()) is not None:
             self.pool.remove(c)
-        if not self.ctx.streams:
+        srcs = [src for src in self.ctx.open if not self.ctx.state.window(src).hidden]
+        if not srcs:
             empty = Gtk.Label(label="waiting for windows: anything you open shows up here",
                               hexpand=True, wrap=True)
             empty.add_css_class("hint")
             self.pool.append(empty)
             return
-        for src, st in self.ctx.streams.items():
-            self.cards[src] = self._card(src, st)
+        for src in srcs:
+            self.cards[src] = self._card(src)
             self.pool.append(self.cards[src])
         self._mark_pool()
 
-    def _card(self, src: str, st: Stream) -> Gtk.Widget:
+    def _card(self, src: str) -> Gtk.Widget:
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=192, hexpand=False)
         card.add_css_class("poolcard")
-        pic = Gtk.Picture(paintable=st.paintable, content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True,
+        pic = Gtk.Picture(paintable=self.ctx.paintable(src), content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True,
                           width_request=176, height_request=99)
         card.append(pic)
 
@@ -729,7 +872,7 @@ class ControlWindow(Adw.ApplicationWindow):
         entry.grab_focus()
 
     def _pick_card(self, src: str) -> None:
-        tiles = self.ctx.state.layout().tiles
+        tiles = self.ctx.state.edited().tiles
         on = [i for i, t in enumerate(tiles) if t.src == src]
         if on:
             self.ctx.select(on[-1])
@@ -737,12 +880,12 @@ class ControlWindow(Adw.ApplicationWindow):
             self._add_tile(src)
 
     def _add_tile(self, src: str) -> None:
-        lay = self.ctx.state.layout()
-        st = self.ctx.streams.get(src)
+        lay = self.ctx.state.edited()
+        p = self.ctx.paintables.get(src)
         lay.tiles.append(model.Tile(src, 0, 0, 1, 1))
         t = lay.tiles[-1]  # goes on the right of what's there, just as tall
         t.x, t.y, t.w, t.h = model.attach(lay, len(lay.tiles) - 1, "right",
-                                          st.paintable.aspect() if st else 16 / 9)
+                                          p.aspect() if p else 16 / 9)
         self.ctx.select(len(lay.tiles) - 1)
         self.ctx.changed()
 

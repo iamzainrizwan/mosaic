@@ -1,8 +1,8 @@
 {
   "uuid": "mosaic-windows@iamzainrizwan.github.io",
   "name": "mosaic windows",
-  "description": "Lets mosaic name the windows you capture: exposes open windows' titles, apps and sizes over D-Bus.",
+  "description": "Lets mosaic capture your windows: lists open windows' titles, apps and sizes over D-Bus and draws pool thumbnails.",
   "shell-version": ["45", "46", "47", "48"],
   "url": "https://github.com/iamzainrizwan/mosaic",
-  "version": 3
+  "version": 4
 }

@@ -4,13 +4,13 @@ tile live app windows onto one 1920×1080 stage, flip between saved layouts, and
 screenshare just that stage. a small, single-purpose take on what OBS scenes do,
 for GNOME on Wayland.
 
-- **pool**: add windows through GNOME's picker; each becomes a live, named feed
-- **layouts**: which window goes where and how big; switch between them with one click
+- **pool**: every open window shows up on its own, no picker
+- **layouts**: which window goes where and how big. edit any layout while another one
+  stays on the output, then put it live with one click
 - **swap**: drag a different window onto a tile to replace it, keeping the slot
 - **output**: a clean window with nothing but the stage. park it on another workspace,
   press F11, and share it in Meet / Zoom / Discord
-- remembers your windows between launches (portal restore token), so no re-picking
-  while they stay open
+- remembers your tiles between launches; a reopened app takes its old tiles back
 
 ## run
 
@@ -26,27 +26,28 @@ mosaic
 
 or without installing: `python3 -m mosaic` from the repo.
 
-**window names:** GNOME's picker never tells apps which window you chose (on GNOME 46
-even the size it reports is just the monitor's). `install.sh` also installs a tiny shell
-extension (`extension/`) that lists open windows with a small thumbnail of each over
-D-Bus, and mosaic names each new capture by matching its first frame against those
-thumbnails. On Wayland a new or updated extension only loads after you log out and back
-in once. Without it, windows are "window 1, 2, …" and you rename them in the pool.
+**shell extension:** `install.sh` also installs a small GNOME Shell extension
+(`extension/`) that lists your open windows over D-Bus and draws thumbnails for the
+pool. mosaic captures each window it puts on a tile straight from GNOME's screencast
+service. On Wayland a new or updated extension only loads after you log out and back in
+once. Without it mosaic can't see any windows.
 
 ## use
 
-1. open the apps you want to show, then **add windows** and tick them all (the
-   picker allows several at once)
+1. open the apps you want to show: they appear in the pool after a few seconds
 2. drag windows from the pool onto the stage. drag to move, pull the bottom-right
    corner to resize. tiles snap to edges, thirds, the centre and each other
-3. make more layouts (new / duplicate) and click between them
+3. make more layouts (new / duplicate). clicking one opens it in the editor while the
+   output keeps showing the live one (marked **live**); press ▶ next to it,
+   double-click it or hit **show on output** to put it live
 4. pick an output size in the header (1920×1080 or 1280×720, in real screen pixels),
    drag the output window to another workspace and share it. it has no title bar, so
    the share is only the stage: drag anywhere on it to move it, double-click or F11 for
    fullscreen
 
-windows that aren't on the current layout pause (their pool thumbnails refresh every
-few seconds); the ones on stage capture at up to 30fps.
+only windows on a tile are captured: the live and edited layouts at up to 30fps, the
+rest of the layouts paused. pool-only windows aren't captured at all; their thumbnails
+come from the extension every few seconds.
 
 state lives in `~/.config/mosaic/state.json`.
 

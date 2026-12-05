@@ -81,16 +81,26 @@ class Layout:
 class State:
     windows: list[Window] = field(default_factory=list)
     layouts: list[Layout] = field(default_factory=lambda: [Layout(name="layout 1")])
-    current: str = ""
+    current: str = ""      # the live layout: what the output window shows
+    editing: str = ""      # the layout open in the editor (can differ from the live one)
     output: str = "1080"   # output window size: "1080", "720" or "full"
 
     # ---- lookup ----
     def layout(self) -> Layout:
+        """The live layout."""
         for l in self.layouts:
             if l.id == self.current:
                 return l
         self.current = self.layouts[0].id
         return self.layouts[0]
+
+    def edited(self) -> Layout:
+        """The layout open in the editor; the live one unless another was picked."""
+        for l in self.layouts:
+            if l.id == self.editing:
+                return l
+        self.editing = self.layout().id
+        return self.layout()
 
     def window(self, src: str) -> Window | None:
         return next((w for w in self.windows if w.src == src), None)
@@ -167,7 +177,7 @@ class State:
         else:
             l = Layout(name=f"layout {n}")
         self.layouts.append(l)
-        self.current = l.id
+        self.editing = l.id  # opens in the editor; the output keeps showing the live one
         return l
 
     def delete_layout(self, lid: str) -> None:
@@ -176,6 +186,8 @@ class State:
         self.layouts = [l for l in self.layouts if l.id != lid]
         if self.current == lid:
             self.current = self.layouts[0].id
+        if self.editing == lid:
+            self.editing = self.current
 
     # ---- persistence ----
     def save(self, path: str | None = None) -> None:
@@ -205,9 +217,10 @@ class State:
             layouts=[Layout(id=l["id"], name=l["name"], tiles=[Tile(**t) for t in l["tiles"]])
                      for l in d.get("layouts", [])] or [Layout(name="layout 1")],
             current=d.get("current", ""),
+            editing=d.get("editing", ""),
             output=d.get("output", "1080"),
         )
-        st.layout()  # fixes a dangling current id
+        st.layout(), st.edited()  # fix dangling ids
         return st
 
 

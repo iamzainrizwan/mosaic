@@ -130,8 +130,11 @@ class Persistence(unittest.TestCase):
         st = State()
         st.sync([win(1, "desmos")])
         st.layout().tiles.append(Tile("w1", 1, 2, 3, 4))
+        live = st.layout().id
         dup = st.add_layout(copy_from=st.layout())
-        self.assertEqual(st.current, dup.id)
+        self.assertEqual(st.editing, dup.id)   # opens in the editor...
+        self.assertEqual(st.current, live)     # ...without going live
+        st.current = dup.id
         dup.tiles[0].x = 99
         self.assertEqual(st.layouts[0].tiles[0].x, 1)  # deep copy
         with tempfile.TemporaryDirectory() as d:
@@ -145,6 +148,23 @@ class Persistence(unittest.TestCase):
         self.assertEqual(back.current, back.layouts[0].id)
         back.delete_layout(back.current)                 # never deletes the last one
         self.assertEqual(len(back.layouts), 1)
+
+    def test_edit_another_layout_without_going_live(self):
+        st = State()
+        first = st.layout()
+        self.assertIs(st.edited(), first)          # nothing picked: edit the live one
+        other = st.add_layout()
+        self.assertIs(st.edited(), other)
+        self.assertIs(st.layout(), first)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "state.json")
+            st.save(p)
+            back = State.load(p)
+        self.assertEqual((back.current, back.editing), (first.id, other.id))
+        back.delete_layout(other.id)               # deleting the edited one opens the live one
+        self.assertEqual(back.edited().id, first.id)
+        back.editing = "gone"
+        self.assertEqual(back.edited().id, first.id)
 
     def test_missing_or_corrupt_file(self):
         with tempfile.TemporaryDirectory() as d:

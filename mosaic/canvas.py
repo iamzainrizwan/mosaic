@@ -70,12 +70,16 @@ class Canvas(Gtk.Widget):
         if editable:
             self._setup_editing()
 
+    def lay(self) -> model.Layout:
+        """The editor shows the layout being edited, the output the live one."""
+        return self.ctx.state.edited() if self.editable else self.ctx.state.layout()
+
     # ---- geometry ----
     def view(self) -> tuple[float, float, float, float]:
         """The canvas area shown: the stage, plus room around it in the editor to drag into."""
         if self._frozen:
             return self._frozen
-        x, y, w, h = self.ctx.state.layout().bounds()
+        x, y, w, h = self.lay().bounds()
         if not self.editable:
             return x, y, w, h
         m = max(w, h) * 0.12
@@ -98,7 +102,7 @@ class Canvas(Gtk.Widget):
         W, H = self.get_width(), self.get_height()
         s, ox, oy = self.geom()
         snap.append_color(DESK if self.editable else BLACK, _rect(0, 0, W, H))
-        lay = self.ctx.state.layout()
+        lay = self.lay()
         bx, by, bw, bh = lay.bounds()
         stage = _rect(ox + bx * s, oy + by * s, bw * s, bh * s)
         snap.append_color(BLACK, stage)
@@ -107,18 +111,18 @@ class Canvas(Gtk.Widget):
         snap.push_clip(_rect(0, 0, W, H))
         for i, t in enumerate(lay.tiles):
             x, y, w, h = ox + t.x * s, oy + t.y * s, t.w * s, t.h * s
-            st = self.ctx.streams.get(t.src)
-            tex = st.paintable.tex if st and st.alive else None
+            p = self.ctx.paintables.get(t.src)  # live frames, or a thumbnail while it starts
+            tex = p.tex if p and t.src in self.ctx.open else None  # a closed window shows nothing
             if tex is not None:
-                dx, dy, dw, dh = model.fit_contain(*st.paintable.size(), w, h)
+                dx, dy, dw, dh = model.fit_contain(*p.size(), w, h)
                 snap.save()
                 snap.translate(_pt(x + dx, y + dy))
-                st.paintable.snapshot(snap, dw, dh)
+                p.snapshot(snap, dw, dh)
                 snap.restore()
             elif self.editable:
                 snap.append_color(EMPTY, _rect(x, y, w, h))
             if self.editable:
-                self._chrome(snap, i, t, x, y, w, h, missing=tex is None)
+                self._chrome(snap, i, t, x, y, w, h)
         snap.pop()
 
     def _empty(self, snap, x, y, w, h) -> None:
@@ -139,13 +143,13 @@ class Canvas(Gtk.Widget):
             snap.append_layout(lay, EDGE_TEXT)
             snap.restore()
 
-    def _chrome(self, snap, i, t, x, y, w, h, missing) -> None:
+    def _chrome(self, snap, i, t, x, y, w, h) -> None:
         sel = i == self.ctx.selected
         col, bw = (ACCENT, 2) if sel else (EDGE, 1)
         rr = Gsk.RoundedRect()
         rr.init_from_rect(_rect(x, y, w, h), 0)
         snap.append_border(rr, [bw] * 4, [col] * 4)
-        name = self.ctx.state.name_of(t.src) + ("  (closed)" if missing and t.src not in self.ctx.streams else "")
+        name = self.ctx.state.name_of(t.src) + ("  (closed)" if t.src not in self.ctx.open else "")
         lay = self.create_pango_layout(name)
         lay.set_width(max(1, int(w - 28)) * Pango.SCALE)  # long titles stop at the tile's edge
         lay.set_ellipsize(Pango.EllipsizeMode.END)
@@ -179,7 +183,7 @@ class Canvas(Gtk.Widget):
         return abs(ox + (t.x + t.w) * s - x) < HANDLE and abs(oy + (t.y + t.h) * s - y) < HANDLE
 
     def _pick(self, x: float, y: float) -> tuple[int, str]:
-        lay = self.ctx.state.layout()
+        lay = self.lay()
         sel = self.ctx.selected
         if 0 <= sel < len(lay.tiles) and self._corner(lay.tiles[sel], x, y):
             return sel, "resize"
@@ -199,7 +203,7 @@ class Canvas(Gtk.Widget):
         if i < 0:
             self._drag = None
             return
-        t = self.ctx.state.layout().tiles[i]
+        t = self.lay().tiles[i]
         self._drag = (i, mode, t.x, t.y, t.w, t.h)
         self._frozen = self.view()  # the stage changes shape as the tile moves: hold the view
 
@@ -208,7 +212,7 @@ class Canvas(Gtk.Widget):
             return
         i, mode, x0, y0, w0, h0 = self._drag
         s = self.geom()[0]
-        lay = self.ctx.state.layout()
+        lay = self.lay()
         if i >= len(lay.tiles):
             return
         t = lay.tiles[i]
@@ -226,10 +230,10 @@ class Canvas(Gtk.Widget):
 
     def _drop(self, _t, value, x, y) -> bool:
         src = str(value)
-        lay = self.ctx.state.layout()
+        lay = self.lay()
         cx, cy = self.to_canvas(x, y)
-        st = self.ctx.streams.get(src)
-        aspect = st.paintable.aspect() if st else 16 / 9
+        p = self.ctx.paintables.get(src)
+        aspect = p.aspect() if p else 16 / 9
         lay.tiles.append(model.Tile(src, *model.place_new(lay, aspect, cx, cy)))
         i = len(lay.tiles) - 1
         t = lay.tiles[i]

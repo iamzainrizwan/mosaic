@@ -1,20 +1,22 @@
 """One captured window: a pipewiresrc pipeline feeding a shared Gdk.Paintable.
 
-The same paintable is drawn by the pool thumbnail, the preview and the output,
-so each frame is copied once and only re-drawn by GTK.
+The same paintable is drawn by the pool card, the editor and the output, so each
+frame is copied once and only re-drawn by GTK. Windows that aren't captured get
+the shell extension's thumbnails in the same paintable.
 
-Cost control:
-  - frames stay on the GPU as DMA-BUFs when PipeWire offers them (the usual case)
-  - otherwise frames come straight from PipeWire as BGRx/BGRA, no videoconvert pass
-    (falls back to videoconvert only if the compositor offers something else)
+Cost and safety:
+  - frames stay on the GPU as DMA-BUFs. Plain-memory frames make GNOME 46 copy the
+    window on the CPU, which segfaults the shell when the window can't be drawn
+    (still mapping, minimised), so those modes are off unless MOSAIC_CPU_FRAMES=1
   - at most MAX_FPS frames per second are copied; the rest are dropped before
     any copy happens
-  - windows that aren't on the stage are paused (PipeWire stops asking GNOME
-    to render them) and only grab a single frame now and then for the pool
+  - windows that aren't on the live or edited layout are paused (PipeWire stops
+    asking GNOME to render them)
 """
 from __future__ import annotations
 
 import ctypes
+import os
 import time
 
 import gi
@@ -49,12 +51,15 @@ _SLOW = ("pipewiresrc path={node} do-timestamp=true keepalive-time=1000 "
          "! videoconvert ! video/x-raw,format=BGRA "
          "! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false")
 
+# GPU only by default: see the module docstring
+_MODES = [_GPU, _FAST, _SLOW] if os.environ.get("MOSAIC_CPU_FRAMES") == "1" else [_GPU]
+
+
 def _fourcc(s: str) -> int:
     return ord(s[0]) | ord(s[1]) << 8 | ord(s[2]) << 16 | ord(s[3]) << 24
 
 
 _DRM_FORMAT = {"BGRA": _fourcc("AR24"), "BGRx": _fourcc("XR24")}  # little-endian ARGB/XRGB8888
-_MODES = (_GPU, _FAST, _SLOW)  # tried in order until one delivers frames
 
 _CROP_API = GstVideo.video_crop_meta_api_get_type()
 
@@ -148,6 +153,7 @@ class LivePaintable(GObject.Object, Gdk.Paintable):
         super().__init__()
         self.tex: Gdk.Texture | None = None
         self.crop: tuple[int, int, int, int] | None = None  # window region inside tex
+        self.fed: "Stream | None" = None  # the stream whose frame this is (None: a thumbnail)
 
     def size(self) -> tuple[int, int]:
         """Size of the visible window (the crop if there is one), 0x0 before the first frame."""
@@ -210,14 +216,16 @@ class Stream(GObject.Object):
         "ended": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
-    def __init__(self, src_id: str, node_id: int, size: tuple[int, int] | None = None) -> None:
+    def __init__(self, src_id: str, node_id: int, size: tuple[int, int] | None = None,
+                 paintable: LivePaintable | None = None, active: bool = True) -> None:
         super().__init__()
         self.src_id = src_id
         self.size = tuple(size) if size and len(size) == 2 else None  # window size from GNOME
-        self.paintable = LivePaintable()
+        self.paintable = paintable or LivePaintable()
         self.alive = True
-        self.active = True        # on the stage: full rate. off: paused, occasional snapshot
-        self._one_shot = False
+        self.active = active      # on the live or edited layout: full rate. off: paused
+        self.started = time.monotonic()
+        self._one_shot = not active  # paused from the start: run until the first frame
         self._pending: Gdk.Texture | None = None
         self._crop: tuple[int, int, int, int] | None = None   # from the crop meta
         self._pad: tuple[int, int, int, int] | None = None    # from padded_crop
@@ -310,7 +318,8 @@ class Stream(GObject.Object):
         return tex
 
     def _fall_back(self) -> None:
-        """Rebuild with the next, more conservative pipeline (GPU -> plain memory -> videoconvert)."""
+        """Rebuild with the next pipeline (GPU -> plain memory -> videoconvert, the last two only
+        with MOSAIC_CPU_FRAMES=1); with none left the stream ends and mosaic retries later."""
         if self._mode + 1 >= len(_MODES):
             return self._on_end()
         self._mode += 1
@@ -327,7 +336,7 @@ class Stream(GObject.Object):
                 if self._got_frame:  # GPU frames worked before: drop this one, don't switch modes
                     print(f"{self.src_id}: skipped a GPU frame ({e})", flush=True)
                     return GLib.SOURCE_REMOVE
-                print(f"{self.src_id}: GPU frames unavailable ({e}), using plain memory", flush=True)
+                print(f"{self.src_id}: GPU frames unavailable ({e})", flush=True)
                 self._fall_back()
                 return GLib.SOURCE_REMOVE
         if tex is not None and self.alive:
@@ -338,6 +347,7 @@ class Stream(GObject.Object):
             if self.trim and time.monotonic() >= self._bars_next:
                 self._measure_bars(tex, region)
             self.paintable.set_texture(tex, (self._bars if self.trim else None) or region)
+            self.paintable.fed = self
             self.emit("frame")
             if self._one_shot and not self.active:
                 self._one_shot = False
@@ -388,7 +398,7 @@ class Stream(GObject.Object):
     def _recheck_bars(self) -> bool:
         self._bars_recheck = 0
         tex = self.paintable.tex
-        if self.trim and self.alive and tex is not None:
+        if self.trim and self.alive and tex is not None and self.paintable.fed is self:
             self._measure_bars(tex, self._region)
             self.paintable.set_texture(tex, self._bars or self._region)
             self.emit("frame")
@@ -397,7 +407,7 @@ class Stream(GObject.Object):
     def set_trim(self, on: bool) -> None:
         self.trim, self._bars, self._bars_seen, self._bars_next = on, None, None, 0.0
         tex = self.paintable.tex
-        if self.alive and tex is not None:
+        if self.alive and tex is not None and self.paintable.fed is self:
             if on:
                 self._measure_bars(tex, self._region)
             self.paintable.set_texture(tex, self._region)
@@ -412,12 +422,6 @@ class Stream(GObject.Object):
             return
         self._one_shot = False
         self.pipeline.set_state(Gst.State.PLAYING if on else Gst.State.PAUSED)
-
-    def snapshot(self) -> None:
-        """Grab a single fresh frame for a paused (off-stage) window's thumbnail."""
-        if self.alive and not self.active and not self._one_shot:
-            self._one_shot = True
-            self.pipeline.set_state(Gst.State.PLAYING)
 
     def _teardown(self) -> None:
         self.pipeline.set_state(Gst.State.NULL)
@@ -439,4 +443,25 @@ class Stream(GObject.Object):
         if self._bars_recheck:
             GLib.source_remove(self._bars_recheck)
             self._bars_recheck = 0
+        self._keep_last_frame()
         self._teardown()
+
+    def _keep_last_frame(self) -> None:
+        """The paintable outlives the stream (the pool and stage keep showing the window),
+        but a GPU frame still holds one of PipeWire's buffers: swap in a CPU copy so
+        nothing points into the stream once it's gone."""
+        p = self.paintable
+        if p.fed is not self:
+            return
+        p.fed = None
+        if p.tex is None or isinstance(p.tex, Gdk.MemoryTexture):
+            return
+        try:
+            dl = Gdk.TextureDownloader.new(p.tex)
+            dl.set_format(Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED)
+            data, stride = dl.download_bytes()
+            p.set_texture(Gdk.MemoryTexture.new(p.tex.get_width(), p.tex.get_height(),
+                                                Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, data, stride),
+                          p.crop)
+        except GLib.Error:
+            p.tex, p.crop = None, None

@@ -33,9 +33,15 @@ No build step, linter or dependency file.
   new windows and lets a reopened one take over a closed record, and with it the tiles,
   by equal title, else the most similar title from the same app (≥ 0.5, so an app's
   start page doesn't steal a deck's tile). Closed records no tile uses are dropped.
+- Layouts: `State.current` is the live layout (output window), `State.editing` the one
+  open in the editor (`State.edited()`); they differ until the user puts it live.
 - Capture: `Ctx.poll()` reads open windows from the GNOME Shell extension in
-  `extension/` (ESM, shell 45–48, `GetWindows` on the session bus) every 2s and starts a
-  `mutter.WindowCast` per window: `org.gnome.Mutter.ScreenCast` CreateSession →
+  `extension/` (ESM, shell 45–48, `GetWindows` on the session bus) every 2s.
+  `Ctx._reconcile()` casts only open windows some layout's tile uses (a `mutter.WindowCast`
+  each, stopped `LINGER_SECONDS` after no tile uses it); pool-only windows get thumbnails
+  from the extension's `GetThumbs` instead, so they have no screencast session at all.
+  Failed captures back off (`RETRY_SECONDS`, then wait for the window to change), and
+  minimised windows are never started or thumbnailed. A cast: `org.gnome.Mutter.ScreenCast` CreateSession →
   RecordWindow(window-id) → Start → `PipeWireStreamAdded` gives the node, and
   `pipewiresrc path=<node>` reads it from the session's PipeWire daemon. No portal or
   picker. Mosaic's own windows are skipped by app id and title, and so are dialogs and
@@ -43,13 +49,18 @@ No build step, linter or dependency file.
   been open with a real size for `SETTLE_SECONDS`: recording a short-lived window (a
   screenshare picker) can crash GNOME 46's shell in mutter's CPU-copy path. Without the extension
   nothing is captured (a toast says so).
-- `live.py`: `Stream` = one `pipewiresrc ! appsink` pipeline feeding a `LivePaintable`
-  that the pool card, editor canvas and output canvas all draw (one copy per frame).
-  Pipeline modes are tried in order, falling back on error before the first frame:
-  DMA-BUF on the GPU (`Gdk.DmabufTextureBuilder`, linear modifier) → plain-memory
-  BGRx/BGRA → `videoconvert`. Empty buffers (mutter failed to capture) are skipped, never a reason to fall back. Frames arrive on the GStreamer thread; textures are built
+- `live.py`: `Stream` = one `pipewiresrc ! appsink` pipeline feeding the window's
+  `LivePaintable` (`Ctx.paintables`, one per open window, outliving its stream) that the
+  pool card, editor canvas and output canvas all draw (one copy per frame); thumbnails go
+  in the same paintable. Frames are DMA-BUF only (`Gdk.DmabufTextureBuilder`, linear
+  modifier): a plain-memory consumer makes GNOME 46 copy the window on the CPU, which
+  segfaults the shell (`cairo_image_surface_get_data` in libmutter) when the window
+  can't be drawn. `MOSAIC_CPU_FRAMES=1` re-enables the plain-memory and `videoconvert`
+  fallbacks. Empty buffers (mutter failed to capture) are skipped. `Ctx._drop` stops the
+  pipeline before the mutter session, and a stopping stream swaps its last GPU frame for
+  a CPU copy so nothing holds PipeWire's buffers. Frames arrive on the GStreamer thread; textures are built
   on the main thread via `GLib.idle_add`. Capped at `MAX_FPS`, dropped before any copy.
-  Off-stage streams are PAUSED and grab a one-shot frame every 5s for thumbnails.
+  Streams not on the live or edited layout are PAUSED (after their first frame).
   Per-window black-bar trimming (`Window.trim`) re-measures about once a second and
   only applies a result two measurements agree on.
 - `app.py`: `Ctx` is the shared hub (state, streams, casts, canvases, callback lists
