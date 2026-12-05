@@ -11,7 +11,9 @@ thread through GLib.idle_add.
 """
 from __future__ import annotations
 
+import http.client
 import json
+import queue
 import threading
 import time
 import urllib.parse
@@ -21,9 +23,13 @@ import cairo
 import gi
 
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, GLib  # noqa: E402
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, GLib  # noqa: E402
 
 PAGE_PREFIX = "mosaic-"
+STREAM_FPS = 6       # live stage frames to the iPad, at most (only when something changed)
+STREAM_SIDE = 1280   # px, longest side of a streamed frame
+STREAM_QUALITY = "70"
 LIVE_TTL = 5.0     # an in-progress stroke nobody finished disappears after this long
 HL_ALPHA = 0.4     # highlighter: inkpad multiplies it onto paper, here it's see-through
 
@@ -228,6 +234,11 @@ class Ink:
 
         self._post(f"screen?{q}", png, "image/png", then)
 
+    def goto(self, layout_id: str) -> None:
+        """Bring the iPad (follow mode) to the layout's page."""
+        op = {"type": "goto", "page": page_id(layout_id), "from": "mosaic"}
+        self._post("op", json.dumps(op).encode(), "application/json", lambda _e: None)
+
     def clear(self, layout_id: str, done) -> None:
         op = {"type": "clear", "page": page_id(layout_id), "from": "mosaic"}
         self._post("op", json.dumps(op).encode(), "application/json", done)
@@ -271,3 +282,51 @@ class Ink:
                                     GLib.Bytes.new(bytes(surf.get_data())), surf.get_stride())
         self._cache[key] = (tag, tex)
         return tex
+
+
+class Streamer:
+    """Sends the live stage to inkpad's /frame as jpegs. The main thread hands over raw
+    pixels; one sender thread encodes and posts them over a kept-alive connection. Only
+    the newest frame waits: if the link is slow, older ones are dropped, never queued."""
+
+    def __init__(self) -> None:
+        self._slot: queue.Queue = queue.Queue(maxsize=1)
+        self.busy = False
+        self.error: str | None = None
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def offer(self, url: str, layout_id: str, title: str, tex: Gdk.Texture) -> None:
+        dl = Gdk.TextureDownloader.new(tex)
+        dl.set_format(Gdk.MemoryFormat.R8G8B8)
+        data, stride = dl.download_bytes()
+        job = (url, page_id(layout_id), title, data, tex.get_width(), tex.get_height(), stride)
+        try:
+            self._slot.get_nowait()  # an unsent older frame: replace it
+        except queue.Empty:
+            pass
+        self.busy = True
+        self._slot.put(job)
+
+    def _run(self) -> None:
+        conn, conn_for = None, None
+        while True:
+            url, pid, title, data, w, h, stride = self._slot.get()
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_bytes(data, GdkPixbuf.Colorspace.RGB, False, 8, w, h, stride)
+                ok, jpeg = pb.save_to_bufferv("jpeg", ["quality"], [STREAM_QUALITY])
+                u = urllib.parse.urlsplit(url)
+                if conn is None or conn_for != (u.scheme, u.netloc):
+                    cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+                    conn, conn_for = cls(u.netloc, timeout=10), (u.scheme, u.netloc)
+                q = urllib.parse.urlencode({"page": pid, "title": title, "w": w, "h": h})
+                conn.request("POST", f"{u.path}frame?{q}", body=bytes(jpeg),
+                             headers={"Content-Type": "image/jpeg"})
+                r = conn.getresponse()
+                r.read()
+                self.error = None if r.status == 200 else f"inkpad said {r.status}"
+            except (OSError, http.client.HTTPException, GLib.Error) as e:
+                self.error = str(e)
+                if conn is not None:
+                    conn.close()
+                conn = None
+            self.busy = not self._slot.empty()

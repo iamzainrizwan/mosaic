@@ -20,7 +20,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from . import model  # noqa: E402
 from .canvas import Canvas, render_stage  # noqa: E402
-from .ink import Ink  # noqa: E402
+from .ink import STREAM_FPS, STREAM_SIDE, Ink, Streamer  # noqa: E402
 from .live import LivePaintable, Stream  # noqa: E402
 from .mutter import WindowCast  # noqa: E402
 
@@ -84,8 +84,9 @@ class Ctx:
         self._first_poll = True
         self.toast = lambda msg: print(msg, file=sys.stderr)
         GLib.timeout_add_seconds(THUMB_SECONDS, self._refresh_thumbs)
-        self.ink = Ink(on_change=self.redraw)
+        self.ink = Ink(on_change=lambda: [c.queue_draw() for c in self.canvases])  # not a stage change
         self.ink.start(self.state.inkpad)
+        self.seq = 0  # bumps whenever the stage may look different (for the ipad stream)
 
     def paintable(self, src: str) -> LivePaintable:
         p = self.paintables.get(src)
@@ -147,6 +148,7 @@ class Ctx:
         self.redraw()
 
     def redraw(self) -> None:
+        self.seq += 1
         for c in self.canvases:
             c.queue_draw()
 
@@ -544,7 +546,7 @@ class ControlWindow(Adw.ApplicationWindow):
         status.add_css_class("hint")
         head.append(status)
         box.append(head)
-        hint = Gtk.Label(label="send the live stage to inkpad, write over it on the ipad, "
+        hint = Gtk.Label(label="stream the live stage to inkpad, write over it on the ipad, "
                                "and the ink shows on the output", xalign=0, wrap=True, max_width_chars=40)
         hint.add_css_class("hint")
         box.append(hint)
@@ -560,8 +562,11 @@ class ControlWindow(Adw.ApplicationWindow):
         focus.connect("leave", set_url)
         entry.add_controller(focus)
         box.append(entry)
-        send = Gtk.Button(label="send screen to ipad")
-        send.add_css_class("suggested-action")
+        stream = Gtk.ToggleButton(label="stream screen to ipad")
+        stream.add_css_class("suggested-action")
+        stream.connect("toggled", lambda b: self._set_streaming(b.get_active()))
+        box.append(stream)
+        send = Gtk.Button(label="send one snapshot")
         send.connect("clicked", lambda *_: self._send_screen())
         box.append(send)
         clear = Gtk.Button(label="clear ink")
@@ -576,6 +581,36 @@ class ControlWindow(Adw.ApplicationWindow):
         self.ctx.ink.on_status.append(show_status)
         show_status(self.ctx.ink.connected)
         return btn
+
+    def _set_streaming(self, on: bool) -> None:
+        """Stream the live stage to inkpad (STREAM_FPS at most, only frames that changed).
+        Stopping leaves the last frame there as a still snapshot."""
+        if on and not getattr(self, "_streamer", None):
+            self._streamer = Streamer()
+        if on and not getattr(self, "_stream_src", 0):
+            self._stream_sent, self._stream_lay, self._stream_err = -1, None, None
+            self._stream_src = GLib.timeout_add(1000 // STREAM_FPS, self._stream_tick)
+        elif not on and getattr(self, "_stream_src", 0):
+            GLib.source_remove(self._stream_src)
+            self._stream_src = 0
+            self._send_screen()
+
+    def _stream_tick(self) -> bool:
+        st, ink = self._streamer, self.ctx.ink
+        lay = self.ctx.state.layout()
+        if st.error != self._stream_err:
+            self._stream_err = st.error
+            if st.error:
+                self.ctx.toast(f"ipad stream: {st.error}")
+        if st.busy or not ink.url or (self.ctx.seq == self._stream_sent and lay.id == self._stream_lay):
+            return GLib.SOURCE_CONTINUE
+        if lay.id != self._stream_lay:  # a new layout went live: bring the ipad to its page
+            self._stream_lay = lay.id
+            GLib.timeout_add(600, lambda lid=lay.id: ink.goto(lid) and False)
+        self._stream_sent = self.ctx.seq
+        tex = render_stage(self.ctx, lay, self.get_native().get_renderer(), max_side=STREAM_SIDE)
+        st.offer(ink.url, lay.id, f"mosaic · {lay.name}", tex)
+        return GLib.SOURCE_CONTINUE
 
     def _send_screen(self) -> None:
         lay = self.ctx.state.layout()  # the live stage: what's being shared

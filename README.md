@@ -50,10 +50,11 @@ rest of the layouts paused. pool-only windows aren't captured at all; their thum
 come from the extension every few seconds.
 
 **ipad ink**: with [inkpad](https://github.com/iamzainrizwan/inkpad) running, the
-tablet button in the header sends a snapshot of the live stage to inkpad as a page
-(one per layout; the ipad jumps to it). whatever you write over it on the ipad shows on
-the output, live, on top of the windows. send again to refresh the snapshot (the
-writing stays); **clear ink** wipes it.
+tablet button in the header has **stream screen to ipad**: the live stage streams to an
+inkpad page (one per layout; the ipad jumps to it), at up to 6 frames a second while
+anything on it changes. whatever you write over it on the ipad shows on the output,
+live, on top of the windows. stopping the stream leaves the last frame as a still;
+**send one snapshot** sends just a still. **clear ink** wipes the writing.
 
 state lives in `~/.config/mosaic/state.json`.
 
