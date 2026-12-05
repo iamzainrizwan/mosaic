@@ -1,4 +1,8 @@
-# mosaic
+<p align="center">
+  <img src="data/io.github.iamzainrizwan.mosaic.svg" width="112" alt="mosaic logo">
+</p>
+
+<h1 align="center">mosaic</h1>
 
 tile live app windows onto one 1920×1080 stage, flip between saved layouts, and
 screenshare just that stage. a small, single-purpose take on what OBS scenes do,
