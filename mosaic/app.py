@@ -19,7 +19,8 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from . import model  # noqa: E402
-from .canvas import Canvas  # noqa: E402
+from .canvas import Canvas, render_stage  # noqa: E402
+from .ink import Ink  # noqa: E402
 from .live import LivePaintable, Stream  # noqa: E402
 from .mutter import WindowCast  # noqa: E402
 
@@ -83,6 +84,8 @@ class Ctx:
         self._first_poll = True
         self.toast = lambda msg: print(msg, file=sys.stderr)
         GLib.timeout_add_seconds(THUMB_SECONDS, self._refresh_thumbs)
+        self.ink = Ink(on_change=self.redraw)
+        self.ink.start(self.state.inkpad)
 
     def paintable(self, src: str) -> LivePaintable:
         p = self.paintables.get(src)
@@ -502,6 +505,7 @@ class ControlWindow(Adw.ApplicationWindow):
 
         sizes.connect("notify::selected", size_picked)
         header.pack_end(sizes)
+        header.pack_end(self._ink_button())
 
         body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         body.append(self._sidebar())
@@ -527,6 +531,65 @@ class ControlWindow(Adw.ApplicationWindow):
         self._fill_layouts()
         self._fill_pool()
         self._sync_tilebar()
+
+    # ---- ipad ink ----
+    def _ink_button(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=12, margin_end=12,
+                      margin_top=12, margin_bottom=12, width_request=300)
+        head = Gtk.Box(spacing=8)
+        title = Gtk.Label(label="ipad ink", xalign=0, hexpand=True)
+        title.add_css_class("heading")
+        head.append(title)
+        status = Gtk.Label()
+        status.add_css_class("hint")
+        head.append(status)
+        box.append(head)
+        hint = Gtk.Label(label="send the live stage to inkpad, write over it on the ipad, "
+                               "and the ink shows on the output", xalign=0, wrap=True, max_width_chars=40)
+        hint.add_css_class("hint")
+        box.append(hint)
+        entry = Gtk.Entry(text=self.ctx.state.inkpad, placeholder_text="inkpad address")
+
+        def set_url(*_):
+            self.ctx.state.inkpad = entry.get_text().strip()
+            self.ctx.state.save()
+            self.ctx.ink.start(self.ctx.state.inkpad)
+
+        entry.connect("activate", set_url)
+        focus = Gtk.EventControllerFocus()
+        focus.connect("leave", set_url)
+        entry.add_controller(focus)
+        box.append(entry)
+        send = Gtk.Button(label="send screen to ipad")
+        send.add_css_class("suggested-action")
+        send.connect("clicked", lambda *_: self._send_screen())
+        box.append(send)
+        clear = Gtk.Button(label="clear ink")
+        clear.connect("clicked", lambda *_: self._clear_ink())
+        box.append(clear)
+        btn = Gtk.MenuButton(icon_name="input-tablet-symbolic", popover=Gtk.Popover(child=box),
+                             tooltip_text="iPad ink (inkpad)")
+
+        def show_status(ok: bool) -> None:
+            status.set_label("connected" if ok else ("not connected" if self.ctx.ink.url else "off"))
+
+        self.ctx.ink.on_status.append(show_status)
+        show_status(self.ctx.ink.connected)
+        return btn
+
+    def _send_screen(self) -> None:
+        lay = self.ctx.state.layout()  # the live stage: what's being shared
+        tex = render_stage(self.ctx, lay, self.get_native().get_renderer())
+        name = lay.name
+
+        def done(err):
+            self.ctx.toast(f"couldn't reach inkpad: {err}" if err else f"“{name}” is on the ipad")
+
+        self.ctx.ink.send_screen(lay.id, f"mosaic · {name}", tex.save_to_png_bytes().get_data(), done)
+
+    def _clear_ink(self) -> None:
+        lay = self.ctx.state.layout()
+        self.ctx.ink.clear(lay.id, lambda err: err and self.ctx.toast(f"couldn't reach inkpad: {err}"))
 
     # ---- layouts sidebar ----
     def _sidebar(self) -> Gtk.Widget:

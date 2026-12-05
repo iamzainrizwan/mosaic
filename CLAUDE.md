@@ -71,6 +71,11 @@ No build step, linter or dependency file.
   in real pixels (divides by surface scale for fractional scaling).
 - `canvas.py`: one `Canvas` widget used twice: `editable=True` in the control window
   (drag/resize/drop/selection chrome) and `editable=False` for the output.
+- `ink.py`: iPad ink via inkpad (separate repo, served at `State.inkpad`). Each layout
+  has an inkpad page `mosaic-<layout id>`; `render_stage` (canvas.py) snapshots the live
+  stage, POSTed to inkpad's `/screen` as that page's background (`img` rect on the page).
+  A thread follows inkpad's `/state` + `/events` (SSE) and `Canvas._ink` draws the
+  strokes over the stage, mapped through the `img` rect, cached as one texture per canvas.
 - Extension changes only load after a Wayland log out/in; bump `version` in its
   `metadata.json` when changing it.
 

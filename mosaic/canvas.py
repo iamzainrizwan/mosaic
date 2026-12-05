@@ -123,7 +123,20 @@ class Canvas(Gtk.Widget):
                 snap.append_color(EMPTY, _rect(x, y, w, h))
             if self.editable:
                 self._chrome(snap, i, t, x, y, w, h)
+        self._ink(snap, lay, ox + bx * s, oy + by * s, bw * s, bh * s)
         snap.pop()
+
+    def _ink(self, snap, lay, x, y, w, h) -> None:
+        """iPad ink from inkpad over the stage (see ink.py), rendered at real pixels."""
+        ink = getattr(self.ctx, "ink", None)
+        if ink is None:
+            return
+        native = self.get_native()
+        surface = native.get_surface() if native else None
+        k = surface.get_scale() if surface is not None else 1.0
+        tex = ink.texture(id(self), lay.id, round(w * k), round(h * k))
+        if tex is not None:
+            snap.append_texture(tex, _rect(x, y, w, h))
 
     def _empty(self, snap, x, y, w, h) -> None:
         """mosaic logo (plus a hint in the editor) while the layout has no tiles."""
@@ -241,3 +254,24 @@ class Canvas(Gtk.Widget):
         self.ctx.select(i)
         self.ctx.changed()
         return True
+
+
+def render_stage(ctx, lay: model.Layout, renderer: Gsk.Renderer, max_side: int = 1600) -> Gdk.Texture:
+    """The layout's stage as a texture, no ink or chrome, at most max_side px a side:
+    the snapshot that goes to the iPad."""
+    bx, by, bw, bh = lay.bounds()
+    k = min(1.0, max_side / bw, max_side / bh)
+    W, H = max(1, round(bw * k)), max(1, round(bh * k))
+    snap = Gtk.Snapshot()
+    snap.append_color(BLACK, _rect(0, 0, W, H))
+    for t in lay.tiles:
+        p = ctx.paintables.get(t.src)
+        if p is None or p.tex is None or t.src not in ctx.open:
+            continue
+        x, y, w, h = (t.x - bx) * k, (t.y - by) * k, t.w * k, t.h * k
+        dx, dy, dw, dh = model.fit_contain(*p.size(), w, h)
+        snap.save()
+        snap.translate(_pt(x + dx, y + dy))
+        p.snapshot(snap, dw, dh)
+        snap.restore()
+    return renderer.render_texture(snap.to_node(), _rect(0, 0, W, H))

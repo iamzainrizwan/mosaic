@@ -84,6 +84,7 @@ class State:
     current: str = ""      # the live layout: what the output window shows
     editing: str = ""      # the layout open in the editor (can differ from the live one)
     output: str = "1080"   # output window size: "1080", "720" or "full"
+    inkpad: str = "http://alexandria.local/inkpad/"  # where the iPad writes (see ink.py)
 
     # ---- lookup ----
     def layout(self) -> Layout:
@@ -219,6 +220,7 @@ class State:
             current=d.get("current", ""),
             editing=d.get("editing", ""),
             output=d.get("output", "1080"),
+            inkpad=d.get("inkpad", cls.inkpad),
         )
         st.layout(), st.edited()  # fix dangling ids
         return st

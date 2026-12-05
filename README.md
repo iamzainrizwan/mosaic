@@ -49,6 +49,12 @@ only windows on a tile are captured: the live and edited layouts at up to 30fps,
 rest of the layouts paused. pool-only windows aren't captured at all; their thumbnails
 come from the extension every few seconds.
 
+**ipad ink**: with [inkpad](https://github.com/iamzainrizwan/inkpad) running, the
+tablet button in the header sends a snapshot of the live stage to inkpad as a page
+(one per layout; the ipad jumps to it). whatever you write over it on the ipad shows on
+the output, live, on top of the windows. send again to refresh the snapshot (the
+writing stays); **clear ink** wipes it.
+
 state lives in `~/.config/mosaic/state.json`.
 
 ## tests
