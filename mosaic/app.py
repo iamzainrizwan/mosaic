@@ -670,7 +670,7 @@ class ControlWindow(Adw.ApplicationWindow):
         self._mark_pool()
 
     def _card(self, src: str, st: Stream) -> Gtk.Widget:
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=192, hexpand=False)
         card.add_css_class("poolcard")
         pic = Gtk.Picture(paintable=st.paintable, content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True,
                           width_request=176, height_request=99)
@@ -693,21 +693,35 @@ class ControlWindow(Adw.ApplicationWindow):
         pic.set_cursor_from_name("pointer")
 
         row = Gtk.Box(spacing=2)
-        name = Gtk.EditableLabel(text=self.ctx.state.name_of(src), hexpand=True, width_chars=10)
-
-        def renamed(lbl, _p):
-            if not lbl.get_editing():
-                self.ctx.state.rename(src, lbl.get_text().strip() or "window")
-                self.ctx.changed()
-                self._sync_tilebar()
-
-        name.connect("notify::editing", renamed)
+        name = Gtk.Label(label=self.ctx.state.name_of(src), xalign=0, hexpand=True,
+                         ellipsize=Pango.EllipsizeMode.END, width_chars=1, max_width_chars=1,
+                         tooltip_text=self.ctx.state.name_of(src) + "\n(double-click to rename)")
+        dbl = Gtk.GestureClick()
+        dbl.connect("pressed", lambda _g, n, *_: n == 2 and self._rename_card(name, src))
+        name.add_controller(dbl)
         row.append(name)
         row.append(_icon_button("list-add-symbolic", "Add to this layout, on the right", lambda: self._add_tile(src)))
         row.append(_icon_button("window-close-symbolic", "Stop capturing this window",
                                 lambda: self.ctx.forget(src)))
         card.append(row)
         return card
+
+    def _rename_card(self, label: Gtk.Label, src: str) -> None:
+        entry = Gtk.Entry(text=self.ctx.state.name_of(src), width_chars=24)
+        pop = Gtk.Popover(child=entry)
+        pop.set_parent(label)
+
+        def done(*_):
+            self.ctx.state.rename(src, entry.get_text().strip() or "window")
+            pop.popdown()
+            self.ctx.changed()
+            self._fill_pool()
+            self._sync_tilebar()
+
+        entry.connect("activate", done)
+        pop.connect("closed", lambda p: GLib.idle_add(p.unparent))
+        pop.popup()
+        entry.grab_focus()
 
     def _pick_card(self, src: str) -> None:
         tiles = self.ctx.state.layout().tiles

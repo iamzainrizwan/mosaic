@@ -13,7 +13,8 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Graphene", "1.0")
 gi.require_version("Gsk", "4.0")
-from gi.repository import Gdk, GObject, Graphene, Gsk, Gtk  # noqa: E402
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, GObject, Graphene, Gsk, Gtk, Pango  # noqa: E402
 
 from . import model  # noqa: E402
 
@@ -146,6 +147,8 @@ class Canvas(Gtk.Widget):
         snap.append_border(rr, [bw] * 4, [col] * 4)
         name = self.ctx.state.name_of(t.src) + ("  (closed)" if missing and t.src not in self.ctx.streams else "")
         lay = self.create_pango_layout(name)
+        lay.set_width(max(1, int(w - 28)) * Pango.SCALE)  # long titles stop at the tile's edge
+        lay.set_ellipsize(Pango.EllipsizeMode.END)
         lw, lh = lay.get_pixel_size()
         snap.append_color(LABEL_BG, _rect(x + 4, y + 4, lw + 12, lh + 6))
         snap.save()
