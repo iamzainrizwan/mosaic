@@ -8,15 +8,34 @@ from mosaic.model import CANVAS_H, CANVAS_W, Layout, Session, State, Tile
 
 
 class Geometry(unittest.TestCase):
-    def test_place_new_fits_and_keeps_aspect(self):
-        x, y, w, h = model.place_new(16 / 9)
-        self.assertAlmostEqual(w / h, 16 / 9)
-        self.assertTrue(0 <= x and x + w <= CANVAS_W and 0 <= y and y + h <= CANVAS_H)
-        x, y, w, h = model.place_new(0.5, 1900, 1070)  # tall window dropped in a corner
+    def test_place_new_matches_stage_height(self):
+        x, y, w, h = model.place_new(Layout(), 16 / 9, 960, 540)
+        self.assertEqual((x, y, w, h), (0, 0, 1920, 1080))   # empty: a 1080-high stage
+        lay = Layout(tiles=[Tile("a:0", 0, 0, 1600, 900)])
+        x, y, w, h = model.place_new(lay, 0.5, 2000, 450)
+        self.assertEqual(h, 900)
         self.assertAlmostEqual(w / h, 0.5)
-        self.assertLessEqual(h, CANVAS_H * 0.9 + 1e-9)
-        self.assertAlmostEqual(x + w, CANVAS_W)
-        self.assertAlmostEqual(y + h, CANVAS_H)
+        self.assertAlmostEqual(x + w / 2, 2000)
+
+    def test_attach_right_same_height(self):
+        lay = Layout(tiles=[Tile("a:0", 0, 0, 1920, 1080), Tile("a:1", 50, 50, 10, 10)])
+        x, y, w, h = model.attach(lay, 1, "right", 0.75)   # a notes window beside the slides
+        self.assertEqual((x, y, h), (1920, 0, 1080))
+        self.assertAlmostEqual(w, 810)
+        x, y, w, h = model.attach(lay, 1, "below", 4.0)
+        self.assertEqual((x, y, w, h), (0, 1080, 1920, 480))
+        x, y, w, h = model.attach(lay, 1, "left", 1.0)
+        self.assertEqual((x, w), (-1080, 1080))
+
+    def test_bounds_is_the_stage(self):
+        self.assertEqual(Layout().bounds(), (0, 0, CANVAS_W, CANVAS_H))
+        lay = Layout(tiles=[Tile("a:0", 0, 0, 1920, 1080), Tile("a:1", 1920, 0, 810, 1080)])
+        self.assertEqual(lay.bounds(), (0, 0, 2730, 1080))
+        self.assertEqual(lay.bounds(skip=1), (0, 0, 1920, 1080))
+
+    def test_output_size_keeps_stage_shape(self):
+        self.assertEqual(model.output_size(2730, 1080, 1920, 1080), (1920, 760))
+        self.assertEqual(model.output_size(1000, 2000, 1920, 1080), (540, 1080))
 
     def test_snap_move_to_edges_and_neighbours(self):
         lay = Layout(tiles=[Tile("a:0", 0, 0, 500, 300), Tile("a:1", 900, 400, 400, 300)])
@@ -28,7 +47,10 @@ class Geometry(unittest.TestCase):
     def test_snap_resize_keeps_aspect(self):
         lay = Layout(tiles=[Tile("a:0", 0, 0, 800, 450)])
         w, h = model.snap_resize(lay, 0, 955, 16 / 9)
-        self.assertEqual(w, CANVAS_W / 2)        # right edge snapped to the centre line
+        self.assertEqual((w, h), (955, 955 / (16 / 9)))  # alone: nothing to snap to
+        lay.tiles.append(Tile("a:1", 960, 600, 400, 300))
+        w, h = model.snap_resize(lay, 0, 955, 16 / 9)
+        self.assertEqual(w, 960)                 # right edge onto the neighbour's left
         self.assertAlmostEqual(w / h, 16 / 9)
         w, h = model.snap_resize(lay, 0, 5, 16 / 9)
         self.assertEqual(w, model.MIN_TILE)
@@ -94,15 +116,6 @@ class Persistence(unittest.TestCase):
 
 
 class Tiling(unittest.TestCase):
-    def test_place_in_fits_region_centred(self):
-        x, y, w, h = model.place_in((0, 0, 2 / 3, 1), 16 / 9)
-        self.assertEqual((x, w), (0, 1280))
-        self.assertAlmostEqual(h, 720)
-        self.assertAlmostEqual(y, 180)
-        x, y, w, h = model.place_in((2 / 3, 0, 1 / 3, 1), 0.5)  # tall window in the right third
-        self.assertAlmostEqual(h, CANVAS_H)
-        self.assertAlmostEqual(x + w / 2, CANVAS_W * 5 / 6)
-
     def test_tile_all_slide_and_text_side_by_side(self):
         rects = model.tile_all([16 / 9, 0.8])
         (ax, ay, aw, ah), (bx, by, bw, bh) = rects

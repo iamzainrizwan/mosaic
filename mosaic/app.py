@@ -86,6 +86,7 @@ class Ctx:
         self.on_select = []   # callbacks()
         self.on_pool = []     # callbacks()
         self.on_layouts = []  # callbacks()
+        self.on_stage = []    # callbacks(), after a saved change that may reshape the stage
         self.toast = lambda msg: print(msg, file=sys.stderr)
         GLib.timeout_add_seconds(5, self._refresh_thumbs)
 
@@ -110,6 +111,8 @@ class Ctx:
         self.redraw()
         if save:
             self.state.save()
+            for cb in self.on_stage:
+                cb()
 
     def select(self, i: int) -> None:
         self.selected = i
@@ -122,7 +125,7 @@ class Ctx:
         self.update_activity()
         self.state.save()
         self.redraw()
-        for cb in self.on_layouts + self.on_select:
+        for cb in self.on_layouts + self.on_select + self.on_stage:
             cb()
 
     def pool_changed(self) -> None:
@@ -264,7 +267,19 @@ class Ctx:
         return GLib.SOURCE_REMOVE
 
     def _on_frame(self, st: Stream) -> None:
-        if any(t.src == st.src_id for t in self.state.layout().tiles):
+        tiles = [t for t in self.state.layout().tiles if t.src == st.src_id]
+        if not tiles:
+            return
+        a = st.paintable.aspect()
+        dragging = any(c._drag for c in self.canvases if c.editable)
+        off = [t for t in tiles if abs(t.w / t.h - a) > a * 0.01]
+        if off and not dragging:
+            # the window changed shape (resized, cropped, bars trimmed): the tile follows,
+            # keeping its width, so the stage never has black bars of mosaic's own
+            for t in off:
+                t.h = t.w / a
+            self.changed()
+        else:
             self.redraw()
 
     def _on_ended(self, st: Stream) -> None:
@@ -284,7 +299,7 @@ class OutputWindow(Gtk.Window):
     """The clean stage you share. No title bar, so the share is only the stage.
 
     Drag anywhere to move it (or Super+drag), double-click or F11 for fullscreen.
-    Sizes are in real screen pixels, so Meet captures exactly 1920x1080 / 1280x720."""
+    It takes the stage's shape, as big as fits in 1920x1080 / 1280x720 real screen pixels."""
 
     def __init__(self, app: Adw.Application, ctx: Ctx) -> None:
         super().__init__(application=app, title="mosaic output", decorated=False)
@@ -305,9 +320,17 @@ class OutputWindow(Gtk.Window):
         move.connect("drag-end", lambda *_: setattr(self, "_moving", False))
         move.connect("cancel", lambda *_: setattr(self, "_moving", False))
         canvas.add_controller(move)
-        w, h = OUTPUT_SIZES.get(ctx.state.output, OUTPUT_SIZES["1080"])
+        w, h = self._size(ctx.state.output)
         self.set_default_size(w, h)
         self.connect("realize", lambda *_: GLib.idle_add(self.apply_size, ctx.state.output))
+        ctx.on_stage.append(lambda: self.get_realized() and not self.is_fullscreen()
+                            and self.apply_size(ctx.state.output))
+
+    def _size(self, key: str) -> tuple[int, int]:
+        """The stage's shape, as big as fits in the chosen output size (real pixels)."""
+        bw, bh = OUTPUT_SIZES.get(key, OUTPUT_SIZES["1080"])
+        _x, _y, sw, sh = self.ctx.state.layout().bounds()
+        return model.output_size(sw, sh, bw, bh)
 
     def _drag(self, g: Gtk.GestureDrag, dx, dy) -> None:
         if abs(dx) + abs(dy) < 6 or self.is_fullscreen():
@@ -325,7 +348,7 @@ class OutputWindow(Gtk.Window):
             return GLib.SOURCE_REMOVE
         self.unfullscreen()
         self.unmaximize()
-        w, h = OUTPUT_SIZES.get(key, OUTPUT_SIZES["1080"])
+        w, h = self._size(key)
         surface = self.get_surface()
         scale = surface.get_scale() if surface is not None else 1.0  # fractional scaling aware
         self.set_default_size(round(w / scale), round(h / scale))
@@ -506,14 +529,14 @@ class ControlWindow(Adw.ApplicationWindow):
 
         places = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         pop = Gtk.Popover(child=places)
-        for label, frac in model.PLACES:
+        for label, side in model.SIDES:
             b = Gtk.Button(label=label)
             b.add_css_class("flat")
             b.get_child().set_xalign(0)
-            b.connect("clicked", lambda _b, f=frac: (pop.popdown(), self._place(f)))
+            b.connect("clicked", lambda _b, sd=side: (pop.popdown(), self._place(sd)))
             places.append(b)
         place = Gtk.MenuButton(icon_name="view-dual-symbolic", popover=pop,
-                               tooltip_text="Put this window in a part of the stage")
+                               tooltip_text="Put this window against a side of the others, matching their height or width")
         place.add_css_class("flat")
 
         self.tile_btns = [
@@ -580,18 +603,16 @@ class ControlWindow(Adw.ApplicationWindow):
             self.ctx.select(len(lay.tiles) - 1)
             self.ctx.changed()
 
-    def _place(self, frac) -> None:
+    def _place(self, side: str) -> None:
         lay, i = self._sel_tile()
         if i >= 0:
             t = lay.tiles[i]
-            t.x, t.y, t.w, t.h = model.place_in(frac, self.ctx.aspect_of(t))
+            t.x, t.y, t.w, t.h = model.attach(lay, i, side, self.ctx.aspect_of(t))
             self.ctx.changed()
 
     def _tile_all(self) -> None:
         lay = self.ctx.state.layout()
-        on_stage = [t for t in lay.tiles if t.x < model.CANVAS_W and t.x + t.w > 0
-                    and t.y < model.CANVAS_H and t.y + t.h > 0]  # parked tiles stay parked
-        tiles = [on_stage[k] for k in model.reading_order(on_stage)]
+        tiles = [lay.tiles[k] for k in model.reading_order(lay.tiles)]
         rects = model.tile_all([self.ctx.aspect_of(t) for t in tiles])
         for t, r in zip(tiles, rects):
             t.x, t.y, t.w, t.h = r
@@ -655,7 +676,7 @@ class ControlWindow(Adw.ApplicationWindow):
 
         name.connect("notify::editing", renamed)
         row.append(name)
-        row.append(_icon_button("list-add-symbolic", "Add to this layout", lambda: self._add_tile(src)))
+        row.append(_icon_button("list-add-symbolic", "Add to this layout, on the right", lambda: self._add_tile(src)))
         row.append(_icon_button("window-close-symbolic", "Stop capturing this window",
                                 lambda: self.ctx.forget(src)))
         card.append(row)
@@ -664,7 +685,10 @@ class ControlWindow(Adw.ApplicationWindow):
     def _add_tile(self, src: str) -> None:
         lay = self.ctx.state.layout()
         st = self.ctx.streams.get(src)
-        lay.tiles.append(model.Tile(src, *model.place_new(st.paintable.aspect() if st else 16 / 9)))
+        lay.tiles.append(model.Tile(src, 0, 0, 1, 1))
+        t = lay.tiles[-1]  # goes on the right of what's there, just as tall
+        t.x, t.y, t.w, t.h = model.attach(lay, len(lay.tiles) - 1, "right",
+                                          st.paintable.aspect() if st else 16 / 9)
         self.ctx.select(len(lay.tiles) - 1)
         self.ctx.changed()
 

@@ -1,7 +1,8 @@
 """State that survives restarts: capture sessions, window names, layouts.
 
 Pure python (no GTK) so it can be tested headless.
-Canvas coordinates are always 1920x1080; the widgets scale them to fit.
+Tiles live on an open canvas: the stage is whatever box wraps a layout's tiles, so it
+grows as windows are added beside or below. An empty layout's stage is 1920x1080.
 """
 from __future__ import annotations
 
@@ -54,6 +55,11 @@ class Layout:
     id: str = field(default_factory=_id)
     name: str = "layout"
     tiles: list[Tile] = field(default_factory=list)
+
+    def bounds(self, skip: int = -1) -> tuple[float, float, float, float]:
+        """The stage: the box around every tile (but tile skip); 1920x1080 if there are none."""
+        ts = [t for i, t in enumerate(self.tiles) if i != skip]
+        return bounds_of(ts)
 
     def hit(self, px: float, py: float) -> int:
         """Index of the topmost tile under a canvas point, or -1."""
@@ -150,25 +156,43 @@ class State:
 
 # ---- geometry helpers ----
 
-def place_new(aspect: float, cx: float | None = None, cy: float | None = None) -> tuple[float, float, float, float]:
-    """A fresh tile: half the canvas wide, centred on (cx, cy), kept on the canvas."""
+def bounds_of(tiles: list[Tile]) -> tuple[float, float, float, float]:
+    if not tiles:
+        return 0.0, 0.0, float(CANVAS_W), float(CANVAS_H)
+    x0, y0 = min(t.x for t in tiles), min(t.y for t in tiles)
+    x1, y1 = max(t.x + t.w for t in tiles), max(t.y + t.h for t in tiles)
+    return x0, y0, x1 - x0, y1 - y0
+
+
+SIDES = [("right of the rest", "right"), ("below the rest", "below"),
+         ("left of the rest", "left"), ("above the rest", "above")]
+
+
+def attach(layout: Layout, idx: int, side: str, aspect: float) -> tuple[float, float, float, float]:
+    """A tile against one side of the other tiles' box: as tall as that box when it goes
+    left or right, as wide as it when it goes above or below."""
     aspect = aspect if aspect > 0 else 16 / 9
-    w = CANVAS_W / 2
-    h = w / aspect
-    if h > CANVAS_H * 0.9:
-        h = CANVAS_H * 0.9
-        w = h * aspect
-    cx = CANVAS_W / 2 if cx is None else cx
-    cy = CANVAS_H / 2 if cy is None else cy
-    x = min(max(cx - w / 2, 0), CANVAS_W - w)
-    y = min(max(cy - h / 2, 0), CANVAS_H - h)
-    return x, y, w, h
+    if not [t for i, t in enumerate(layout.tiles) if i != idx]:
+        return 0.0, 0.0, CANVAS_H * aspect, float(CANVAS_H)
+    x, y, w, h = layout.bounds(skip=idx)
+    if side in ("right", "left"):
+        tw = h * aspect
+        return (x + w if side == "right" else x - tw), y, tw, h
+    th = w / aspect
+    return x, (y + h if side == "below" else y - th), w, th
 
 
-def _snap_lines(total: float, others: list[tuple[float, float]]) -> list[float]:
-    lines = [0, total / 3, total / 2, 2 * total / 3, total]
+def place_new(layout: Layout, aspect: float, cx: float, cy: float) -> tuple[float, float, float, float]:
+    """A tile dropped at (cx, cy): as tall as the stage (1080 on an empty one), centred there."""
+    aspect = aspect if aspect > 0 else 16 / 9
+    h = layout.bounds()[3] if layout.tiles else CANVAS_H
+    return cx - h * aspect / 2, cy - h / 2, h * aspect, h
+
+
+def _snap_lines(others: list[tuple[float, float]]) -> list[float]:
+    lines = []
     for a, b in others:
-        lines += [a, b]
+        lines += [a, b, (a + b) / 2]
     return lines
 
 
@@ -184,10 +208,11 @@ def _snap1(lo: float, size: float, lines: list[float], thr: float) -> float:
 
 
 def snap_move(layout: Layout, idx: int, x: float, y: float, thr: float = SNAP) -> tuple[float, float]:
+    """Snap a moved tile's edges or centre to the other tiles' edges and centres."""
     t = layout.tiles[idx]
     others = [o for i, o in enumerate(layout.tiles) if i != idx]
-    x = _snap1(x, t.w, _snap_lines(CANVAS_W, [(o.x, o.x + o.w) for o in others]), thr)
-    y = _snap1(y, t.h, _snap_lines(CANVAS_H, [(o.y, o.y + o.h) for o in others]), thr)
+    x = _snap1(x, t.w, _snap_lines([(o.x, o.x + o.w) for o in others]), thr)
+    y = _snap1(y, t.h, _snap_lines([(o.y, o.y + o.h) for o in others]), thr)
     return x, y
 
 
@@ -197,17 +222,23 @@ def snap_resize(layout: Layout, idx: int, w: float, aspect: float, thr: float = 
     others = [o for i, o in enumerate(layout.tiles) if i != idx]
     w = max(MIN_TILE, w)
     right = t.x + w
-    for ln in _snap_lines(CANVAS_W, [(o.x, o.x + o.w) for o in others]):
+    for ln in _snap_lines([(o.x, o.x + o.w) for o in others]):
         if abs(right - ln) <= thr and ln - t.x >= MIN_TILE:
             w = ln - t.x
             break
     else:
         bottom = t.y + w / aspect
-        for ln in _snap_lines(CANVAS_H, [(o.y, o.y + o.h) for o in others]):
+        for ln in _snap_lines([(o.y, o.y + o.h) for o in others]):
             if abs(bottom - ln) <= thr and ln - t.y >= MIN_TILE:
                 w = (ln - t.y) * aspect
                 break
     return w, w / aspect
+
+
+def output_size(stage_w: float, stage_h: float, box_w: int, box_h: int) -> tuple[int, int]:
+    """Output window size for a stage: its shape, as big as fits in box_w x box_h."""
+    _dx, _dy, w, h = fit_contain(stage_w, stage_h, box_w, box_h)
+    return max(1, round(w)), max(1, round(h))
 
 
 def fit_contain(pw: float, ph: float, w: float, h: float) -> tuple[float, float, float, float]:
@@ -220,25 +251,6 @@ def fit_contain(pw: float, ph: float, w: float, h: float) -> tuple[float, float,
 
 
 # ---- tiling ----
-
-# (label, region as fractions of the stage); a tile goes in as big as fits, centred
-PLACES = [
-    ("fill the stage", (0, 0, 1, 1)),
-    ("left half", (0, 0, 1 / 2, 1)),
-    ("right half", (1 / 2, 0, 1 / 2, 1)),
-    ("left two-thirds", (0, 0, 2 / 3, 1)),
-    ("right third", (2 / 3, 0, 1 / 3, 1)),
-    ("left third", (0, 0, 1 / 3, 1)),
-    ("right two-thirds", (1 / 3, 0, 2 / 3, 1)),
-]
-
-
-def place_in(frac: tuple[float, float, float, float], aspect: float) -> tuple[float, float, float, float]:
-    """The biggest aspect-shaped tile inside a stage region (given as fractions), centred."""
-    rx, ry, rw, rh = frac[0] * CANVAS_W, frac[1] * CANVAS_H, frac[2] * CANVAS_W, frac[3] * CANVAS_H
-    dx, dy, dw, dh = fit_contain(aspect if aspect > 0 else 16 / 9, 1, rw, rh)
-    return rx + dx, ry + dy, dw, dh
-
 
 def reading_order(tiles: list[Tile]) -> list[int]:
     """Tile indices top band first, then left to right (bands are a third of the stage)."""

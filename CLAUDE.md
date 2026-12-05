@@ -22,8 +22,12 @@ No build step, linter or dependency file.
 - `model.py`: pure Python, no GTK, so it's the only thing the tests cover. `State`
   (sessions, layouts, current layout, output size) persisted as JSON to
   `~/.config/mosaic/state.json` with an atomic tmp+replace write. Also the geometry
-  helpers (placement, snapping, `fit_contain`) and `match_by_look`. All tile coordinates
-  are in a fixed 1920×1080 canvas space; widgets scale them.
+  helpers (placement, snapping, `fit_contain`, `tile_all`, black-bar `content_box`) and
+  `match_by_look`. Tiles sit on an open canvas: the stage is `Layout.bounds()`, the box
+  around the tiles (1920×1080 when empty), so it grows as windows are attached beside or
+  below. The output window takes the stage's shape; the editor shows it with a margin
+  and freezes its view while a tile is dragged. A tile's height follows its window's
+  shape (`Ctx._on_frame`), so mosaic never adds bars of its own.
 - Source ids are `"<session id>:<stream index>"`. One `Session` = one pass through the
   portal picker (may hold several windows); its `names` and `hidden` lists are indexed by
   stream index, and `token` is the portal restore token, refreshed on every start.
@@ -41,6 +45,8 @@ No build step, linter or dependency file.
   BGRx/BGRA → `videoconvert`. Frames arrive on the GStreamer thread; textures are built
   on the main thread via `GLib.idle_add`. Capped at `MAX_FPS`, dropped before any copy.
   Off-stage streams are PAUSED and grab a one-shot frame every 5s for thumbnails.
+  Per-window black-bar trimming (`Session.trim`) re-measures about once a second and
+  only applies a result two measurements agree on.
 - `app.py`: `Ctx` is the shared hub (state, streams, casts, canvases, callback lists
   `on_select`/`on_pool`/`on_layouts`). After any change call the matching `Ctx` method
   (`changed`, `layouts_changed`, `pool_changed`): they re-run `update_activity()`

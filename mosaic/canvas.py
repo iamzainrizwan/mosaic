@@ -1,4 +1,4 @@
-"""The 1920x1080 stage, drawn scaled-to-fit.
+"""The stage (the box around a layout's tiles), drawn scaled-to-fit.
 
 Used twice: read-only in the output window (what you share) and editable in
 the control window (drag to move, bottom-right corner to resize, drop a window
@@ -16,7 +16,6 @@ gi.require_version("Gsk", "4.0")
 from gi.repository import Gdk, GObject, Graphene, Gsk, Gtk  # noqa: E402
 
 from . import model  # noqa: E402
-from .model import CANVAS_H, CANVAS_W  # noqa: E402
 
 
 def _rgba(s: str) -> Gdk.RGBA:
@@ -66,15 +65,28 @@ class Canvas(Gtk.Widget):
         self.set_vexpand(True)
         self.set_size_request(320, 180)
         self.set_overflow(Gtk.Overflow.HIDDEN)
+        self._frozen = None  # view kept still while a tile is dragged
         if editable:
             self._setup_editing()
 
     # ---- geometry ----
+    def view(self) -> tuple[float, float, float, float]:
+        """The canvas area shown: the stage, plus room around it in the editor to drag into."""
+        if self._frozen:
+            return self._frozen
+        x, y, w, h = self.ctx.state.layout().bounds()
+        if not self.editable:
+            return x, y, w, h
+        m = max(w, h) * 0.12
+        return x - m, y - m, w + 2 * m, h + 2 * m
+
     def geom(self) -> tuple[float, float, float]:
+        """Scale and widget position of canvas (0, 0)."""
         W, H = self.get_width(), self.get_height()
+        vx, vy, vw, vh = self.view()
         pad = 12 if self.editable else 0
-        s = max(0.01, min((W - 2 * pad) / CANVAS_W, (H - 2 * pad) / CANVAS_H))
-        return s, (W - CANVAS_W * s) / 2, (H - CANVAS_H * s) / 2
+        s = max(1e-4, min((W - 2 * pad) / vw, (H - 2 * pad) / vh))
+        return s, (W - vw * s) / 2 - vx * s, (H - vh * s) / 2 - vy * s
 
     def to_canvas(self, x: float, y: float) -> tuple[float, float]:
         s, ox, oy = self.geom()
@@ -85,12 +97,13 @@ class Canvas(Gtk.Widget):
         W, H = self.get_width(), self.get_height()
         s, ox, oy = self.geom()
         snap.append_color(DESK if self.editable else BLACK, _rect(0, 0, W, H))
-        stage = _rect(ox, oy, CANVAS_W * s, CANVAS_H * s)
-        snap.append_color(BLACK, stage)
         lay = self.ctx.state.layout()
+        bx, by, bw, bh = lay.bounds()
+        stage = _rect(ox + bx * s, oy + by * s, bw * s, bh * s)
+        snap.append_color(BLACK, stage)
         if not lay.tiles:
-            self._empty(snap, ox, oy, CANVAS_W * s, CANVAS_H * s)
-        snap.push_clip(stage)
+            self._empty(snap, ox + bx * s, oy + by * s, bw * s, bh * s)
+        snap.push_clip(_rect(0, 0, W, H))
         for i, t in enumerate(lay.tiles):
             x, y, w, h = ox + t.x * s, oy + t.y * s, t.w * s, t.h * s
             st = self.ctx.streams.get(t.src)
@@ -185,6 +198,7 @@ class Canvas(Gtk.Widget):
             return
         t = self.ctx.state.layout().tiles[i]
         self._drag = (i, mode, t.x, t.y, t.w, t.h)
+        self._frozen = self.view()  # the stage changes shape as the tile moves: hold the view
 
     def _update(self, _g, dx, dy) -> None:
         if not self._drag:
@@ -202,6 +216,7 @@ class Canvas(Gtk.Widget):
         self.ctx.changed(save=False)
 
     def _end(self, *_):
+        self._frozen = None
         if self._drag:
             self._drag = None
             self.ctx.changed()
@@ -216,8 +231,10 @@ class Canvas(Gtk.Widget):
         else:
             st = self.ctx.streams.get(src)
             aspect = st.paintable.aspect() if st else 16 / 9
-            lay.tiles.append(model.Tile(src, *model.place_new(aspect, cx, cy)))
+            lay.tiles.append(model.Tile(src, *model.place_new(lay, aspect, cx, cy)))
             i = len(lay.tiles) - 1
+            t = lay.tiles[i]
+            t.x, t.y = model.snap_move(lay, i, t.x, t.y, thr=model.SNAP * 4)
         self.ctx.select(i)
         self.ctx.changed()
         return True
